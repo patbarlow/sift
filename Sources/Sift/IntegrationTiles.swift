@@ -14,6 +14,7 @@ enum IntegrationLogo {
     case gemini
     case groq
     case deepseek
+    case github
 
     /// Logo for an AI provider.
     static func provider(_ kind: LLMProviderKind) -> IntegrationLogo {
@@ -38,6 +39,7 @@ enum IntegrationLogo {
         case .gemini: name = "gemini"
         case .groq: name = "groq"
         case .deepseek: name = "deepseek"
+        case .github: name = dark ? "github-dark" : "github-light"
         }
         guard let url = Bundle.main.url(forResource: name, withExtension: "svg") else {
             return nil
@@ -197,6 +199,7 @@ struct IntegrationSheet: View {
                     case .ai(let p): AIProviderView(provider: p)
                     case .slack: SlackIntegrationView()
                     case .granola: GranolaIntegrationView()
+                    case .github: GitHubIntegrationView()
                     }
                 }
                 .padding(20)
@@ -216,6 +219,7 @@ struct IntegrationSheet: View {
         case .ai(let p): return .provider(p)
         case .slack: return .slack
         case .granola: return .granola
+        case .github: return .github
         }
     }
 
@@ -224,6 +228,7 @@ struct IntegrationSheet: View {
         case .ai(let p): return p.displayName
         case .slack: return "Slack"
         case .granola: return "Granola"
+        case .github: return "GitHub"
         }
     }
 
@@ -569,6 +574,47 @@ struct GranolaIntegrationView: View {
                 }
             }
         }
+    }
+}
+
+struct GitHubIntegrationView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var settings: AppSettings
+    @State private var stored: Bool = Keychain.read(SecretKey.github) != nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connects to GitHub. Sift reads pull requests and issues assigned to you, requesting your review, or mentioning you — read-only, never posts or comments.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if stored {
+                HStack {
+                    Text("Account").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(settings.githubLogin.isEmpty ? settings.githubUserID : "@\(settings.githubLogin)")
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("Connected via GitHub OAuth").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(role: .destructive) { disconnect() } label: {
+                        Label("Disconnect", systemImage: "xmark.circle")
+                    }
+                }
+            } else {
+                Button("Connect with GitHub") { GitHubOAuthCoordinator.shared.start() }
+            }
+        }
+    }
+
+    private func disconnect() {
+        Keychain.delete(SecretKey.github)
+        settings.githubLogin = ""
+        settings.githubUserID = ""
+        stored = false
+        state.refreshConfigured()
     }
 }
 

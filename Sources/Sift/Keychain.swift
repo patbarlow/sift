@@ -52,4 +52,5 @@ enum SecretKey {
     static let deepseek = "DeepSeekAPIKey"
     static let slack = "SlackUserToken"
     static let granola = "GranolaAPIKey"
+    static let github = "GitHubUserToken"
 }

@@ -76,12 +76,13 @@ struct SettingsView: View {
     @State private var modal: SiftModalConfig?
 
     enum IntegrationKind: Identifiable, Hashable {
-        case slack, granola
+        case slack, granola, github
         case ai(LLMProviderKind)
         var id: String {
             switch self {
             case .slack: return "slack"
             case .granola: return "granola"
+            case .github: return "github"
             case .ai(let p): return "ai-\(p.rawValue)"
             }
         }
@@ -234,6 +235,11 @@ struct IntegrationsPane: View {
                         name: "Granola",
                         isConnected: settings.granolaConfigured
                     ) { activeIntegration = .granola }
+                    IntegrationTile(
+                        logo: .github,
+                        name: "GitHub",
+                        isConnected: Keychain.read(SecretKey.github) != nil
+                    ) { activeIntegration = .github }
                 }
             }
         }
