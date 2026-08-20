@@ -1014,6 +1014,13 @@ struct IssueRow: View {
                         .font(.system(size: 13, weight: .semibold))
                         .help("High priority")
                 }
+                if todo.sourceKind == .github {
+                    GitHubKindIcon(
+                        isPullRequest: todo.githubIsPullRequest,
+                        isDraft: todo.githubIsDraft,
+                        mergeableState: todo.githubMergeableState
+                    )
+                }
                 Text(todo.title.redacting(settings.redactionEnabled))
                     .font(settings.titleFont())
                     .foregroundStyle(Color.primary)
@@ -1038,8 +1045,13 @@ struct IssueRow: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                SourcePill(todo: todo, font: settings.channelFont(), redacted: settings.redactionEnabled)
-                    .padding(.top, 2)
+                HStack(spacing: 8) {
+                    SourcePill(todo: todo, font: settings.channelFont(), redacted: settings.redactionEnabled)
+                    if todo.githubIsPullRequest, let a = todo.githubAdditions, let d = todo.githubDeletions {
+                        GitHubDiffStat(additions: a, deletions: d)
+                    }
+                }
+                .padding(.top, 2)
             }
             .padding(.leading, Self.gutter)
             .contentShape(Rectangle())
@@ -1220,6 +1232,74 @@ struct GitHubAwaitingReviewBadge: View {
         .frame(height: 16)
         .background(Capsule().solidTint(Color.purple.opacity(0.14)))
         .help("Waiting on a reviewer — nothing to do here until they respond")
+    }
+}
+
+/// At-a-glance issue-vs-PR marker, drawn rather than an SF Symbol so it
+/// can't silently render blank if a symbol name is wrong. Follows GitHub's
+/// own visual language (a dot for an issue, a small branch glyph for a PR)
+/// so it reads instantly to anyone who's used GitHub, no text needed.
+struct GitHubKindIcon: View {
+    let isPullRequest: Bool
+    let isDraft: Bool
+    let mergeableState: String?
+
+    private var color: Color {
+        if isDraft { return .secondary }
+        if mergeableState == "dirty" { return .red }
+        return InProgressBadge.adaptiveGreen
+    }
+
+    var body: some View {
+        Group {
+            if isPullRequest {
+                GitHubPRGlyph(color: color)
+            } else {
+                Circle()
+                    .strokeBorder(color, lineWidth: 1.5)
+                    .overlay(Circle().fill(color).frame(width: 4, height: 4))
+                    .frame(width: 12, height: 12)
+            }
+        }
+        .help(isPullRequest ? (isDraft ? "Draft pull request" : "Pull request") : "Issue")
+    }
+}
+
+/// Three dots joined by an L-shaped connector — a minimal git-branch/PR
+/// glyph, drawn with Canvas so it never depends on SF Symbol availability.
+private struct GitHubPRGlyph: View {
+    let color: Color
+    var body: some View {
+        Canvas { ctx, size in
+            let r: CGFloat = 1.6
+            let bl = CGPoint(x: 3, y: size.height - 3)
+            let tl = CGPoint(x: 3, y: 3)
+            let tr = CGPoint(x: size.width - 3, y: 3)
+            var path = Path()
+            path.move(to: bl)
+            path.addLine(to: tl)
+            path.addLine(to: tr)
+            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+            for p in [bl, tl, tr] {
+                ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)), with: .color(color))
+            }
+        }
+        .frame(width: 12, height: 12)
+    }
+}
+
+/// Compact +additions/-deletions, for the todo row (the detail sheet shows
+/// the fuller `GitHubPRMetaRow` with branch names alongside it).
+struct GitHubDiffStat: View {
+    let additions: Int
+    let deletions: Int
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text("+\(additions)").foregroundStyle(InProgressBadge.adaptiveGreen)
+            Text("-\(deletions)").foregroundStyle(.red)
+        }
+        .font(.system(size: 10, weight: .semibold, design: .monospaced))
     }
 }
 

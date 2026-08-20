@@ -1100,6 +1100,16 @@ final class SyncWorker {
             }
         }
 
+        /// Plain-English reason, fed to the summariser prompt.
+        var contextLabel: String {
+            switch self {
+            case .reviewRequested: return "You were requested to review this."
+            case .assigned: return "You're assigned to this."
+            case .authored: return "You opened this yourself."
+            case .mentioned: return "You were mentioned in this."
+            }
+        }
+
         func summary(for item: GitHubClient.Item) -> String {
             let author = item.authorLogin.isEmpty ? "Someone" : item.authorLogin
             let kind = item.isPullRequest ? "pull request" : "issue"
@@ -1143,11 +1153,26 @@ final class SyncWorker {
             let item = entry.item
             let threadKey = "github:\(item.key)"
             if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
+            if isThreadIgnored(threadKey, ctx: ctx) { continue }
+
+            // Fetch full detail up front — one call gets us both the body (for
+            // a real summary) and, for PRs, status fields for the row badges.
+            var bodyText: String?
+            var prDetail: GitHubClient.PullRequestDetail?
+            if item.isPullRequest {
+                prDetail = try? await github.pullRequestDetail(repoFullName: item.repoFullName, number: item.number)
+                bodyText = prDetail?.body
+            } else {
+                bodyText = try? await github.issueDetail(repoFullName: item.repoFullName, number: item.number).body
+            }
+
+            let summaryText = (try? await summariseGitHubItem(item: item, reason: entry.reason, body: bodyText))
+                ?? entry.reason.summary(for: item)
 
             let todo = Todo(
                 threadKey: threadKey,
                 title: item.title,
-                summary: entry.reason.summary(for: item),
+                summary: summaryText,
                 classification: TodoClassification.todo.rawValue,
                 status: TodoStatus.open.rawValue,
                 channelID: "github:\(item.repoFullName)",
@@ -1157,20 +1182,69 @@ final class SyncWorker {
                 lastSeenTs: String(format: "%.6f", item.updatedAt.timeIntervalSince1970)
             )
             todo.githubIsPullRequest = item.isPullRequest
+            if let prDetail {
+                todo.githubMergeableState = prDetail.mergeableState
+                // Awaiting someone else's review only means something for PRs
+                // you authored — a PR where you're the requested reviewer is
+                // exactly the opposite (it's waiting on YOU).
+                todo.githubAwaitingReview = prDetail.requestedReviewerCount > 0
+                todo.githubIsDraft = prDetail.draft
+                todo.githubAdditions = prDetail.additions
+                todo.githubDeletions = prDetail.deletions
+            }
             ctx.insert(todo)
             report.newFromGitHub += 1
             Activity.log(.created, todo.title, ctx: ctx)
-
-            // Best-effort: populate conflict/review-wait status immediately so
-            // the badge shows without waiting for the next sync's refresh pass.
-            if item.isPullRequest {
-                await applyPullRequestStatus(to: todo, github: github, repoFullName: item.repoFullName, number: item.number)
-            }
         }
     }
 
-    /// Fetches a PR's current mergeable/review state and writes it onto the
-    /// todo. Returns true if the PR turned out to be merged/closed (caller
+    private static let githubSummariseSystem = """
+    You write a one-sentence summary of a GitHub issue or pull request for
+    the person it's been matched to — what it's about, in plain terms.
+
+    Return ONLY a JSON object:
+      "summary": one sentence, max ~25 words, second person ("you"/"your").
+
+    Rules:
+    * Base it only on the title/body given — don't invent details that
+      aren't there.
+    * Say what the work item actually is, not just "this is assigned to
+      you" — that's already implied by how it's presented elsewhere.
+    * If the reason is "review requested", make clear a review is wanted.
+    * If "authored", phrase it as the user's own PR/issue.
+    * No corporate hedging, no "please review at your convenience".
+    * If the body is empty or unhelpful, summarise from the title alone —
+      don't say the body is missing.
+    """
+
+    private func summariseGitHubItem(
+        item: GitHubClient.Item, reason: GitHubReason, body: String?
+    ) async throws -> String {
+        let payload = """
+        Reason this matched: \(reason.contextLabel)
+        Kind: \(item.isPullRequest ? "pull request" : "issue")
+        Repo: \(item.repoFullName)
+        Author: \(item.authorLogin)
+        Title: \(item.title)
+
+        Body:
+        \((body ?? "").isEmpty ? "(none)" : String((body ?? "").prefix(2000)))
+        """
+        let json = try await llm.sendForJSON(
+            tier: .fast,
+            system: systemPrompt(Self.githubSummariseSystem),
+            userMessage: payload,
+            maxTokens: 120,
+            temperature: 0.2
+        )
+        guard let summary = json["summary"] as? String, !summary.isEmpty else {
+            throw GitHubClient.GitHubError.decode("no summary in response")
+        }
+        return summary
+    }
+
+    /// Fetches a PR's current mergeable/review/draft state and writes it onto
+    /// the todo. Returns true if the PR turned out to be merged (caller
     /// closes the todo in that case).
     @discardableResult
     private func applyPullRequestStatus(
@@ -1180,10 +1254,10 @@ final class SyncWorker {
             return false
         }
         todo.githubMergeableState = detail.mergeableState
-        // Awaiting someone else's review only means something for PRs you
-        // authored — a PR where you're the requested reviewer is exactly the
-        // opposite (it's waiting on YOU).
         todo.githubAwaitingReview = detail.requestedReviewerCount > 0
+        todo.githubIsDraft = detail.draft
+        todo.githubAdditions = detail.additions
+        todo.githubDeletions = detail.deletions
         return detail.merged
     }
 

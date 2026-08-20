@@ -93,6 +93,9 @@ final class Todo {
     var githubIsPullRequest: Bool = false
     var githubMergeableState: String?   // "clean" | "dirty" | "blocked" | "unstable" | "unknown" | nil
     var githubAwaitingReview: Bool = false
+    var githubIsDraft: Bool = false
+    var githubAdditions: Int?
+    var githubDeletions: Int?
 
     enum SourceKind {
         case slackChannel

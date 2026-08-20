@@ -688,11 +688,14 @@ struct TodoDetailSheet: View {
                     GitHubPRMetaRow(detail: pr)
                 }
                 if let body = githubLoader.body, !body.isEmpty {
-                    Text(settings.redactionEnabled ? body.redactingPII() : body)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color.primary.opacity(0.9))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                    if settings.redactionEnabled {
+                        Text(body.redactingPII())
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.primary.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        GitHubMarkdownView(text: body)
+                    }
                 }
                 if !githubLoader.comments.isEmpty {
                     Divider().opacity(0.5)
@@ -748,13 +751,17 @@ private struct GitHubCommentRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
             ThreadAvatar(url: avatarURL, name: comment.authorLogin, size: 22)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(redacted ? comment.authorLogin.redactingPII() : comment.authorLogin)
                     .font(.system(size: 12, weight: .semibold))
-                Text(redacted ? comment.body.redactingPII() : comment.body)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color.primary.opacity(0.9))
-                    .fixedSize(horizontal: false, vertical: true)
+                if redacted {
+                    Text(comment.body.redactingPII())
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    GitHubMarkdownView(text: comment.body)
+                }
             }
         }
     }
@@ -794,6 +801,12 @@ final class GitHubDetailLoader: ObservableObject {
             return
         }
         let client = GitHubClient(token: token)
+        // Run the detail fetch and the comments fetch concurrently rather
+        // than sequentially — comments don't depend on the detail response,
+        // so there's no reason to wait for one before starting the other.
+        async let commentsResult: [GitHubClient.Comment] = (try? await client.comments(
+            repoFullName: repoFullName, number: number
+        )) ?? []
         do {
             if isPullRequest {
                 let detail = try await client.pullRequestDetail(repoFullName: repoFullName, number: number)
@@ -803,8 +816,9 @@ final class GitHubDetailLoader: ObservableObject {
                 let detail = try await client.issueDetail(repoFullName: repoFullName, number: number)
                 body = detail.body
             }
-            comments = (try? await client.comments(repoFullName: repoFullName, number: number)) ?? []
+            comments = await commentsResult
         } catch {
+            comments = await commentsResult
             self.error = "\(error.localizedDescription)"
         }
         loading = false
