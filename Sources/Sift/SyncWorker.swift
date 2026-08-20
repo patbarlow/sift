@@ -1089,12 +1089,13 @@ final class SyncWorker {
     /// match more than one query, and the highest-priority reason wins for
     /// the summary text.
     private enum GitHubReason: Int {
-        case reviewRequested, assigned, mentioned
+        case reviewRequested, assigned, authored, mentioned
 
         var query: String {
             switch self {
             case .reviewRequested: return "is:open review-requested:@me"
             case .assigned: return "is:open assignee:@me"
+            case .authored: return "is:open is:pr author:@me draft:false"
             case .mentioned: return "is:open mentions:@me"
             }
         }
@@ -1107,21 +1108,24 @@ final class SyncWorker {
                 return "\(author) opened this \(kind) and requested your review."
             case .assigned:
                 return "You're assigned to this \(kind) in \(item.repoFullName)."
+            case .authored:
+                return "You opened this \(kind) in \(item.repoFullName)."
             case .mentioned:
                 return "\(author) mentioned you on this \(kind) in \(item.repoFullName)."
             }
         }
     }
 
-    /// Pulls PRs/issues where you're requested for review, assigned, or
-    /// mentioned. Unlike Slack/Granola, GitHub's own search semantics already
-    /// tell us an item is "yours" — no LLM triage needed, so this is a plain
-    /// search + dedupe against what's already tracked.
+    /// Pulls PRs/issues where you're requested for review, assigned,
+    /// mentioned, or that you've opened yourself. Unlike Slack/Granola,
+    /// GitHub's own search semantics already tell us an item is "yours" — no
+    /// LLM triage needed, so this is a plain search + dedupe against what's
+    /// already tracked.
     private func scanGitHub(ctx: ModelContext, report: inout Report) async {
         guard let github else { return }
 
         var byKey: [String: (item: GitHubClient.Item, reason: GitHubReason)] = [:]
-        for reason in [GitHubReason.reviewRequested, .assigned, .mentioned] {
+        for reason in [GitHubReason.reviewRequested, .assigned, .authored, .mentioned] {
             do {
                 let items = try await github.search(query: reason.query)
                 for item in items {
@@ -1152,14 +1156,40 @@ final class SyncWorker {
                 lastSlackActivity: item.updatedAt,
                 lastSeenTs: String(format: "%.6f", item.updatedAt.timeIntervalSince1970)
             )
+            todo.githubIsPullRequest = item.isPullRequest
             ctx.insert(todo)
             report.newFromGitHub += 1
             Activity.log(.created, todo.title, ctx: ctx)
+
+            // Best-effort: populate conflict/review-wait status immediately so
+            // the badge shows without waiting for the next sync's refresh pass.
+            if item.isPullRequest {
+                await applyPullRequestStatus(to: todo, github: github, repoFullName: item.repoFullName, number: item.number)
+            }
         }
     }
 
+    /// Fetches a PR's current mergeable/review state and writes it onto the
+    /// todo. Returns true if the PR turned out to be merged/closed (caller
+    /// closes the todo in that case).
+    @discardableResult
+    private func applyPullRequestStatus(
+        to todo: Todo, github: GitHubClient, repoFullName: String, number: Int
+    ) async -> Bool {
+        guard let detail = try? await github.pullRequestDetail(repoFullName: repoFullName, number: number) else {
+            return false
+        }
+        todo.githubMergeableState = detail.mergeableState
+        // Awaiting someone else's review only means something for PRs you
+        // authored — a PR where you're the requested reviewer is exactly the
+        // opposite (it's waiting on YOU).
+        todo.githubAwaitingReview = detail.requestedReviewerCount > 0
+        return detail.merged
+    }
+
     /// Closes GitHub-sourced todos whose PR/issue has since been closed or
-    /// merged. Cheap per-item state check rather than a full re-search.
+    /// merged, and refreshes conflict/review-wait status on the rest. One or
+    /// two lightweight per-item calls rather than a full re-search.
     private func refreshGitHubTodos(ctx: ModelContext, report: inout Report) async {
         guard let github else { return }
         let open = ((try? ctx.fetch(FetchDescriptor<Todo>())) ?? []).filter {
@@ -1171,19 +1201,35 @@ final class SyncWorker {
                   let number = Int(todo.threadKey[todo.threadKey.index(after: hashIdx)...]) else { continue }
             let repoFullName = String(todo.channelID.dropFirst("github:".count))
             do {
-                let state = try await github.issueState(repoFullName: repoFullName, number: number)
-                if state == "closed" {
-                    todo.status = TodoStatus.done.rawValue
-                    todo.completedAt = Date()
-                    todo.completionReason = "Closed on GitHub"
-                    todo.updatedAt = Date()
-                    report.autoClosed += 1
-                    Activity.log(.autoDone, todo.title, ctx: ctx)
+                if todo.githubIsPullRequest {
+                    let merged = await applyPullRequestStatus(to: todo, github: github, repoFullName: repoFullName, number: number)
+                    if merged {
+                        close(todo, reason: "Merged on GitHub", ctx: ctx, report: &report)
+                    } else {
+                        let state = try await github.issueState(repoFullName: repoFullName, number: number)
+                        if state == "closed" {
+                            close(todo, reason: "Closed on GitHub", ctx: ctx, report: &report)
+                        }
+                    }
+                } else {
+                    let state = try await github.issueState(repoFullName: repoFullName, number: number)
+                    if state == "closed" {
+                        close(todo, reason: "Closed on GitHub", ctx: ctx, report: &report)
+                    }
                 }
             } catch {
                 report.errors.append("github refresh \(todo.threadKey): \(error.localizedDescription)")
             }
         }
+    }
+
+    private func close(_ todo: Todo, reason: String, ctx: ModelContext, report: inout Report) {
+        todo.status = TodoStatus.done.rawValue
+        todo.completedAt = Date()
+        todo.completionReason = reason
+        todo.updatedAt = Date()
+        report.autoClosed += 1
+        Activity.log(.autoDone, todo.title, ctx: ctx)
     }
 
     /// DM-type channels (1:1 "D…" and group "G…") have no real threading — every

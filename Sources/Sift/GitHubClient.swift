@@ -110,6 +110,96 @@ actor GitHubClient {
         return resp.state
     }
 
+    struct IssueDetail {
+        let body: String?
+        let commentsCount: Int
+    }
+
+    struct PullRequestDetail {
+        let body: String?
+        let additions: Int
+        let deletions: Int
+        let changedFiles: Int
+        let headRef: String
+        let baseRef: String
+        let merged: Bool
+        let mergeableState: String?
+        let draft: Bool
+        let commentsCount: Int
+        let requestedReviewerCount: Int
+    }
+
+    struct Comment: Identifiable, Hashable {
+        let id: Int
+        let authorLogin: String
+        let body: String
+        let createdAt: Date
+    }
+
+    /// Body + comment count for a plain issue.
+    func issueDetail(repoFullName: String, number: Int) async throws -> IssueDetail {
+        struct Resp: Decodable {
+            let body: String?
+            let comments: Int
+        }
+        let resp: Resp = try await get("/repos/\(repoFullName)/issues/\(number)", params: [])
+        return IssueDetail(body: resp.body, commentsCount: resp.comments)
+    }
+
+    /// Full detail for a pull request — body, diff stats, branch names, and
+    /// merge/review state. `mergeable_state` can briefly be "unknown" right
+    /// after GitHub receives a push while it recomputes.
+    func pullRequestDetail(repoFullName: String, number: Int) async throws -> PullRequestDetail {
+        struct Ref: Decodable { let ref: String }
+        struct Reviewer: Decodable {}
+        struct Resp: Decodable {
+            let body: String?
+            let additions: Int
+            let deletions: Int
+            let changed_files: Int
+            let head: Ref
+            let base: Ref
+            let merged: Bool
+            let mergeable_state: String?
+            let draft: Bool
+            let comments: Int
+            let requested_reviewers: [Reviewer]?
+        }
+        let resp: Resp = try await get("/repos/\(repoFullName)/pulls/\(number)", params: [])
+        return PullRequestDetail(
+            body: resp.body,
+            additions: resp.additions,
+            deletions: resp.deletions,
+            changedFiles: resp.changed_files,
+            headRef: resp.head.ref,
+            baseRef: resp.base.ref,
+            merged: resp.merged,
+            mergeableState: resp.mergeable_state,
+            draft: resp.draft,
+            commentsCount: resp.comments,
+            requestedReviewerCount: resp.requested_reviewers?.count ?? 0
+        )
+    }
+
+    /// Conversation comments (not inline review comments) — same endpoint for
+    /// issues and PRs.
+    func comments(repoFullName: String, number: Int) async throws -> [Comment] {
+        struct Resp: Decodable {
+            let id: Int
+            let body: String?
+            let created_at: Date
+            let user: User?
+            struct User: Decodable { let login: String }
+        }
+        let resp: [Resp] = try await get(
+            "/repos/\(repoFullName)/issues/\(number)/comments",
+            params: [URLQueryItem(name: "per_page", value: "20")]
+        )
+        return resp.map {
+            Comment(id: $0.id, authorLogin: $0.user?.login ?? "", body: $0.body ?? "", createdAt: $0.created_at)
+        }
+    }
+
     // MARK: - HTTP plumbing
 
     private func get<T: Decodable>(_ path: String, params: [URLQueryItem]) async throws -> T {

@@ -87,6 +87,13 @@ final class Todo {
     // to lastSlackActivity.
     var lastActivityAt: Date?
 
+    // GitHub-sourced todos only. Populated on scan/refresh from the PR's
+    // mergeable_state and requested_reviewers, so the row can show a status
+    // badge without an extra API call at render time.
+    var githubIsPullRequest: Bool = false
+    var githubMergeableState: String?   // "clean" | "dirty" | "blocked" | "unstable" | "unknown" | nil
+    var githubAwaitingReview: Bool = false
+
     enum SourceKind {
         case slackChannel
         case slackDM
@@ -111,6 +118,23 @@ final class Todo {
         case .slackDM: return channelName
         case .granola: return channelName
         case .github: return channelName
+        }
+    }
+
+    /// Label + SF Symbol for the "open at the source" action, wherever it
+    /// appears (row context menu, detail sheet).
+    var openSourceActionTitle: String {
+        switch sourceKind {
+        case .granola: return "Open Granola note"
+        case .github: return "Open in GitHub"
+        case .slackChannel, .slackDM: return "Open in Slack"
+        }
+    }
+    var openSourceSystemImage: String {
+        switch sourceKind {
+        case .granola: return "note.text"
+        case .github: return "chevron.left.slash.chevron.right"
+        case .slackChannel, .slackDM: return "bubble.left"
         }
     }
 

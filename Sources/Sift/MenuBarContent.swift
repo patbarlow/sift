@@ -610,11 +610,14 @@ struct ArchivedRow: View {
     var body: some View {
         // Same layout as IssueRow: status icon centered in the title line,
         // detail text indented to the shared gutter underneath.
+        let isMerged = todo.completionReason == "Merged on GitHub"
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Image(systemName: todo.statusEnum == .archived ? "archivebox.fill" : "checkmark.circle.fill")
+                Image(systemName: isMerged ? "arrow.triangle.merge"
+                      : todo.statusEnum == .archived ? "archivebox.fill" : "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(todo.statusEnum == .archived
+                    .foregroundStyle(isMerged ? Color.purple.opacity(0.85)
+                                     : todo.statusEnum == .archived
                                      ? Color.secondary.opacity(0.7)
                                      : InProgressBadge.adaptiveGreen.opacity(0.85))
                     .frame(width: 16)
@@ -651,8 +654,8 @@ struct ArchivedRow: View {
                 state.openDetail(todo); dismiss()
             }
             if let url = todo.sourceURL {
-                SiftMenuItem(title: todo.sourceKind == .granola ? "Open Granola note" : "Open in Slack",
-                             systemImage: todo.sourceKind == .granola ? "note.text" : "bubble.left") {
+                SiftMenuItem(title: todo.openSourceActionTitle,
+                             systemImage: todo.openSourceSystemImage) {
                     NSWorkspace.shared.open(url); dismiss()
                 }
             }
@@ -904,8 +907,8 @@ struct IssueRow: View {
                 state.openDetail(todo); dismiss()
             }
             if let url = todo.sourceURL {
-                SiftMenuItem(title: todo.sourceKind == .granola ? "Open Granola note" : "Open in Slack",
-                             systemImage: todo.sourceKind == .granola ? "note.text" : "bubble.left") {
+                SiftMenuItem(title: todo.openSourceActionTitle,
+                             systemImage: todo.openSourceSystemImage) {
                     NSWorkspace.shared.open(url); dismiss()
                 }
             }
@@ -1019,6 +1022,10 @@ struct IssueRow: View {
                 if let due = todo.dueDate, todo.isOpen, !todo.isSnoozed { DueBadge(date: due) }
                 if todo.isInProgress && !todo.isSnoozed { InProgressBadge() }
                 if todo.isStale { StaleBadge() }
+                if todo.sourceKind == .github {
+                    if todo.githubMergeableState == "dirty" { GitHubConflictBadge() }
+                    else if todo.githubAwaitingReview { GitHubAwaitingReviewBadge() }
+                }
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -1184,6 +1191,38 @@ struct DueBadge: View {
     }
 }
 
+struct GitHubConflictBadge: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 8, weight: .semibold))
+            Text("Conflicts")
+                .font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(Color.red)
+        .padding(.horizontal, 5)
+        .frame(height: 16)
+        .background(Capsule().solidTint(Color.red.opacity(0.14)))
+        .help("This branch has merge conflicts")
+    }
+}
+
+struct GitHubAwaitingReviewBadge: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "eye")
+                .font(.system(size: 8, weight: .semibold))
+            Text("Awaiting review")
+                .font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(Color.purple)
+        .padding(.horizontal, 5)
+        .frame(height: 16)
+        .background(Capsule().solidTint(Color.purple.opacity(0.14)))
+        .help("Waiting on a reviewer — nothing to do here until they respond")
+    }
+}
+
 
 // MARK: - Detail panel
 
@@ -1288,6 +1327,22 @@ struct DetailPanel: View {
     }
 }
 
+private func mergedSourceLogo(_ kind: Todo.SourceKind) -> IntegrationLogo {
+    switch kind {
+    case .granola: return .granola
+    case .github: return .github
+    case .slackChannel, .slackDM: return .slack
+    }
+}
+
+private func mergedSourceOpenTitle(_ kind: Todo.SourceKind) -> String {
+    switch kind {
+    case .granola: return "Open Granola note"
+    case .github: return "Open in GitHub"
+    case .slackChannel, .slackDM: return "Open in Slack"
+    }
+}
+
 /// A merged source: title + source label, with open + unmerge icon buttons
 /// that reveal on hover.
 struct MergedSourceRow: View {
@@ -1310,9 +1365,9 @@ struct MergedSourceRow: View {
             HStack(spacing: 2) {
                 if let url = source.sourceURL {
                     SiftButton(variant: .subtle, iconOnly: true) { NSWorkspace.shared.open(url) } content: {
-                        IntegrationLogoView(logo: source.sourceKind == .granola ? .granola : .slack, size: 14)
+                        IntegrationLogoView(logo: mergedSourceLogo(source.sourceKind), size: 14)
                     }
-                    .help(source.sourceKind == .granola ? "Open Granola note" : "Open in Slack")
+                    .help(mergedSourceOpenTitle(source.sourceKind))
                 }
                 SiftButton(variant: .subtle, iconOnly: true, action: onUnmerge) {
                     Image(systemName: "arrow.uturn.backward").font(.system(size: 11, weight: .medium))

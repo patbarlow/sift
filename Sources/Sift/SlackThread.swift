@@ -450,6 +450,8 @@ struct TodoDetailSheet: View {
     static let maxBodyHeight: CGFloat = 560
     static let headerReserve: CGFloat = 64
 
+    @StateObject private var githubLoader: GitHubDetailLoader
+
     init(todo: Todo, onClose: @escaping () -> Void) {
         self.todo = todo
         self.onClose = onClose
@@ -458,9 +460,20 @@ struct TodoDetailSheet: View {
             channelID: parts.first ?? todo.channelID,
             parentTs: parts.count > 1 ? parts[1] : ""
         ))
+
+        // GitHub threadKey is "github:owner/repo#123" — the second `:`-split
+        // part is "owner/repo#123", split again on "#" for repo + number.
+        let githubRest = parts.count > 1 ? parts[1] : ""
+        let githubParts = githubRest.split(separator: "#", maxSplits: 1).map(String.init)
+        _githubLoader = StateObject(wrappedValue: GitHubDetailLoader(
+            repoFullName: githubParts.first ?? todo.channelName,
+            number: githubParts.count > 1 ? (Int(githubParts[1]) ?? 0) : 0,
+            isPullRequest: todo.githubIsPullRequest
+        ))
     }
 
-    private var isSlack: Bool { todo.sourceKind != .granola }
+    private var isSlack: Bool { todo.sourceKind == .slackChannel || todo.sourceKind == .slackDM }
+    private var isGitHub: Bool { todo.sourceKind == .github }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -488,7 +501,10 @@ struct TodoDetailSheet: View {
                 .opacity(0)
                 .accessibilityHidden(true)
         }
-        .task { if isSlack { await loader.load() } }
+        .task {
+            if isSlack { await loader.load() }
+            else if isGitHub { await githubLoader.load() }
+        }
     }
 
     /// Top margin that keeps the card's top edge fixed regardless of content
@@ -538,7 +554,9 @@ struct TodoDetailSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 DetailPanel(todo: todo)
-                if isSlack { threadContainer } else { granolaNote }
+                if isSlack { threadContainer }
+                else if isGitHub { githubContainer }
+                else { granolaNote }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -614,6 +632,182 @@ struct TodoDetailSheet: View {
                 }
             }
         }
+    }
+
+    /// The GitHub issue/PR in its own rounded container: repo + Open in
+    /// GitHub over the diff stat (PRs only), body, and comments.
+    private var githubContainer: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                IntegrationLogoView(logo: .github, size: 14)
+                Text(todo.channelName.redacting(settings.redactionEnabled))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let url = todo.sourceURL {
+                    SiftButton(variant: .secondary) { NSWorkspace.shared.open(url) } content: {
+                        HStack(spacing: 5) {
+                            IntegrationLogoView(logo: .github, size: 13)
+                            Text("Open in GitHub").lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            Divider().opacity(0.5)
+            githubBody
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var githubBody: some View {
+        if githubLoader.loading {
+            HStack { Spacer(); SiftSpinner(); Spacer() }.frame(height: 80)
+        } else if let error = githubLoader.error {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Couldn’t load this item").font(.system(size: 12, weight: .medium))
+                Text(error).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                if let pr = githubLoader.prDetail {
+                    GitHubPRMetaRow(detail: pr)
+                }
+                if let body = githubLoader.body, !body.isEmpty {
+                    Text(settings.redactionEnabled ? body.redactingPII() : body)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                if !githubLoader.comments.isEmpty {
+                    Divider().opacity(0.5)
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(githubLoader.comments) { comment in
+                            GitHubCommentRow(comment: comment, redacted: settings.redactionEnabled)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Branch names + diff stat for a pull request.
+private struct GitHubPRMetaRow: View {
+    let detail: GitHubClient.PullRequestDetail
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10))
+                Text(detail.headRef).font(.system(size: 11, design: .monospaced))
+                Image(systemName: "arrow.right").font(.system(size: 9))
+                Text(detail.baseRef).font(.system(size: 11, design: .monospaced))
+            }
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Text("+\(detail.additions)")
+                    .foregroundStyle(InProgressBadge.adaptiveGreen)
+                Text("-\(detail.deletions)")
+                    .foregroundStyle(.red)
+            }
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        }
+        .padding(.bottom, 2)
+    }
+}
+
+private struct GitHubCommentRow: View {
+    let comment: GitHubClient.Comment
+    let redacted: Bool
+
+    private var avatarURL: URL? {
+        redacted ? nil : URL(string: "https://github.com/\(comment.authorLogin).png")
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            ThreadAvatar(url: avatarURL, name: comment.authorLogin, size: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(redacted ? comment.authorLogin.redactingPII() : comment.authorLogin)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(redacted ? comment.body.redactingPII() : comment.body)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Color.primary.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Loads a GitHub issue/PR's body + comments (and diff stats for PRs) for
+/// the detail sheet, mirroring `ThreadLoader`'s role for Slack.
+@MainActor
+final class GitHubDetailLoader: ObservableObject {
+    @Published var body: String?
+    @Published var comments: [GitHubClient.Comment] = []
+    @Published var prDetail: GitHubClient.PullRequestDetail?
+    @Published var loading = true
+    @Published var error: String?
+
+    private let repoFullName: String
+    private let number: Int
+    private let isPullRequest: Bool
+
+    init(repoFullName: String, number: Int, isPullRequest: Bool) {
+        self.repoFullName = repoFullName
+        self.number = number
+        self.isPullRequest = isPullRequest
+    }
+
+    func load() async {
+        loading = true
+        error = nil
+        guard let token = Keychain.read(SecretKey.github) else {
+            error = "GitHub isn't connected."
+            loading = false
+            return
+        }
+        guard number > 0, !repoFullName.isEmpty else {
+            error = "Couldn't determine which repo/issue this is."
+            loading = false
+            return
+        }
+        let client = GitHubClient(token: token)
+        do {
+            if isPullRequest {
+                let detail = try await client.pullRequestDetail(repoFullName: repoFullName, number: number)
+                prDetail = detail
+                body = detail.body
+            } else {
+                let detail = try await client.issueDetail(repoFullName: repoFullName, number: number)
+                body = detail.body
+            }
+            comments = (try? await client.comments(repoFullName: repoFullName, number: number)) ?? []
+        } catch {
+            self.error = "\(error.localizedDescription)"
+        }
+        loading = false
     }
 }
 
