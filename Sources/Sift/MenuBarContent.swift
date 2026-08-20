@@ -613,9 +613,14 @@ struct ArchivedRow: View {
         let isMerged = todo.completionReason == "Merged on GitHub"
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Image(systemName: isMerged ? "arrow.triangle.merge"
-                      : todo.statusEnum == .archived ? "archivebox.fill" : "checkmark.circle.fill")
-                    .font(.system(size: 14, weight: .regular))
+                Group {
+                    if isMerged {
+                        OcticonView(icon: .merge, size: 14)
+                    } else {
+                        Image(systemName: todo.statusEnum == .archived ? "archivebox.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 14, weight: .regular))
+                    }
+                }
                     .foregroundStyle(isMerged ? Color.purple.opacity(0.85)
                                      : todo.statusEnum == .archived
                                      ? Color.secondary.opacity(0.7)
@@ -1235,10 +1240,57 @@ struct GitHubAwaitingReviewBadge: View {
     }
 }
 
-/// At-a-glance issue-vs-PR marker, drawn rather than an SF Symbol so it
-/// can't silently render blank if a symbol name is wrong. Follows GitHub's
-/// own visual language (a dot for an issue, a small branch glyph for a PR)
-/// so it reads instantly to anyone who's used GitHub, no text needed.
+/// Real Octicons (github.com/primer/octicons, MIT-licensed — the same icon
+/// set GitHub's own UI uses) bundled as template SVGs, loaded the same way
+/// `Lucide` loads its set: `isTemplate = true` discards the SVG's own fill
+/// and lets SwiftUI tint it via `.foregroundStyle`, same as an SF Symbol.
+enum Octicon {
+    case issueOpened, pullRequest, pullRequestDraft, merge
+
+    private var file: String {
+        switch self {
+        case .issueOpened: return "octicon-issue-opened"
+        case .pullRequest: return "octicon-pull-request"
+        case .pullRequestDraft: return "octicon-pull-request-draft"
+        case .merge: return "octicon-merge"
+        }
+    }
+
+    private static var cache: [String: NSImage] = [:]
+
+    var image: NSImage? {
+        if let cached = Self.cache[file] { return cached }
+        guard let url = Bundle.main.url(forResource: file, withExtension: "svg"),
+              let img = NSImage(contentsOf: url) else { return nil }
+        img.isTemplate = true
+        Self.cache[file] = img
+        return img
+    }
+}
+
+struct OcticonView: View {
+    let icon: Octicon
+    var size: CGFloat = 13
+
+    var body: some View {
+        if let img = icon.image {
+            Image(nsImage: img)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+        } else {
+            // Bundling issue, not a runtime condition — fall back rather than
+            // vanish, same contract as Lucide's SF Symbol fallback.
+            Image(systemName: icon == .issueOpened ? "circle" : "arrow.triangle.branch")
+                .font(.system(size: size * 0.85))
+        }
+    }
+}
+
+/// At-a-glance issue-vs-PR marker before the title — GitHub's own iconography
+/// (a dot for an issue, a pull-request glyph for a PR), colored for state, so
+/// it reads instantly to anyone who's used GitHub without a text label.
 struct GitHubKindIcon: View {
     let isPullRequest: Bool
     let isDraft: Bool
@@ -1251,40 +1303,9 @@ struct GitHubKindIcon: View {
     }
 
     var body: some View {
-        Group {
-            if isPullRequest {
-                GitHubPRGlyph(color: color)
-            } else {
-                Circle()
-                    .strokeBorder(color, lineWidth: 1.5)
-                    .overlay(Circle().fill(color).frame(width: 4, height: 4))
-                    .frame(width: 12, height: 12)
-            }
-        }
-        .help(isPullRequest ? (isDraft ? "Draft pull request" : "Pull request") : "Issue")
-    }
-}
-
-/// Three dots joined by an L-shaped connector — a minimal git-branch/PR
-/// glyph, drawn with Canvas so it never depends on SF Symbol availability.
-private struct GitHubPRGlyph: View {
-    let color: Color
-    var body: some View {
-        Canvas { ctx, size in
-            let r: CGFloat = 1.6
-            let bl = CGPoint(x: 3, y: size.height - 3)
-            let tl = CGPoint(x: 3, y: 3)
-            let tr = CGPoint(x: size.width - 3, y: 3)
-            var path = Path()
-            path.move(to: bl)
-            path.addLine(to: tl)
-            path.addLine(to: tr)
-            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
-            for p in [bl, tl, tr] {
-                ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)), with: .color(color))
-            }
-        }
-        .frame(width: 12, height: 12)
+        OcticonView(icon: isPullRequest ? (isDraft ? .pullRequestDraft : .pullRequest) : .issueOpened)
+            .foregroundStyle(color)
+            .help(isPullRequest ? (isDraft ? "Draft pull request" : "Pull request") : "Issue")
     }
 }
 
