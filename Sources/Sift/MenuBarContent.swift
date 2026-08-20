@@ -1093,6 +1093,8 @@ private struct SingleSourcePill: View {
         switch pill.kind {
         case .granola:
             IntegrationLogoView(logo: .granola, size: 12)
+        case .github:
+            IntegrationLogoView(logo: .github, size: 12)
         case .slackChannel, .slackDM:
             IntegrationLogoView(logo: .slack, size: 12)
         }

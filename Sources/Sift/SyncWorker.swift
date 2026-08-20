@@ -17,6 +17,7 @@ final class SyncWorker {
         var newMentions: Int = 0
         var newFromWatchedChannels: Int = 0
         var newFromDMs: Int = 0
+        var newFromGitHub: Int = 0
         var refreshed: Int = 0
         var autoClosed: Int = 0
         var movedInProgress: Int = 0
@@ -32,6 +33,7 @@ final class SyncWorker {
     private let slack: SlackClient
     private let llm: LLMProvider
     private let granola: GranolaClient?
+    private let github: GitHubClient?
 
     /// Process-wide caches for the duration of a single run.
     private var userNameCache: [String: String] = [:]
@@ -73,6 +75,11 @@ final class SyncWorker {
         } else {
             self.granola = nil
         }
+        if let token = Keychain.read(SecretKey.github), !token.isEmpty {
+            self.github = GitHubClient(token: token)
+        } else {
+            self.github = nil
+        }
     }
 
     func runOnce() async -> Report {
@@ -88,6 +95,10 @@ final class SyncWorker {
             try await scanParticipantThreads(ctx: ctx, report: &report)
             if granola != nil {
                 try await scanGranolaMeetings(ctx: ctx, report: &report)
+            }
+            if github != nil {
+                await scanGitHub(ctx: ctx, report: &report)
+                await refreshGitHubTodos(ctx: ctx, report: &report)
             }
             try await refreshTracked(ctx: ctx, report: &report)
             // Free timestamp-only pass: retire todos quiet for too long.
@@ -1072,6 +1083,109 @@ final class SyncWorker {
         return digest.map { String(format: "%02x", $0) }.joined().prefix(8).description
     }
 
+    // MARK: - GitHub
+
+    /// Reasons a PR/issue can be ours, in priority order — a single item can
+    /// match more than one query, and the highest-priority reason wins for
+    /// the summary text.
+    private enum GitHubReason: Int {
+        case reviewRequested, assigned, mentioned
+
+        var query: String {
+            switch self {
+            case .reviewRequested: return "is:open review-requested:@me"
+            case .assigned: return "is:open assignee:@me"
+            case .mentioned: return "is:open mentions:@me"
+            }
+        }
+
+        func summary(for item: GitHubClient.Item) -> String {
+            let author = item.authorLogin.isEmpty ? "Someone" : item.authorLogin
+            let kind = item.isPullRequest ? "pull request" : "issue"
+            switch self {
+            case .reviewRequested:
+                return "\(author) opened this \(kind) and requested your review."
+            case .assigned:
+                return "You're assigned to this \(kind) in \(item.repoFullName)."
+            case .mentioned:
+                return "\(author) mentioned you on this \(kind) in \(item.repoFullName)."
+            }
+        }
+    }
+
+    /// Pulls PRs/issues where you're requested for review, assigned, or
+    /// mentioned. Unlike Slack/Granola, GitHub's own search semantics already
+    /// tell us an item is "yours" — no LLM triage needed, so this is a plain
+    /// search + dedupe against what's already tracked.
+    private func scanGitHub(ctx: ModelContext, report: inout Report) async {
+        guard let github else { return }
+
+        var byKey: [String: (item: GitHubClient.Item, reason: GitHubReason)] = [:]
+        for reason in [GitHubReason.reviewRequested, .assigned, .mentioned] {
+            do {
+                let items = try await github.search(query: reason.query)
+                for item in items {
+                    // First (highest-priority) reason wins if an item matches more than one query.
+                    if byKey[item.key] == nil {
+                        byKey[item.key] = (item, reason)
+                    }
+                }
+            } catch {
+                report.errors.append("github search (\(reason.query)): \(error.localizedDescription)")
+            }
+        }
+
+        for (_, entry) in byKey {
+            let item = entry.item
+            let threadKey = "github:\(item.key)"
+            if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
+
+            let todo = Todo(
+                threadKey: threadKey,
+                title: item.title,
+                summary: entry.reason.summary(for: item),
+                classification: TodoClassification.todo.rawValue,
+                status: TodoStatus.open.rawValue,
+                channelID: "github:\(item.repoFullName)",
+                channelName: item.repoFullName,
+                sourceURL: item.htmlURL,
+                lastSlackActivity: item.updatedAt,
+                lastSeenTs: String(format: "%.6f", item.updatedAt.timeIntervalSince1970)
+            )
+            ctx.insert(todo)
+            report.newFromGitHub += 1
+            Activity.log(.created, todo.title, ctx: ctx)
+        }
+    }
+
+    /// Closes GitHub-sourced todos whose PR/issue has since been closed or
+    /// merged. Cheap per-item state check rather than a full re-search.
+    private func refreshGitHubTodos(ctx: ModelContext, report: inout Report) async {
+        guard let github else { return }
+        let open = ((try? ctx.fetch(FetchDescriptor<Todo>())) ?? []).filter {
+            $0.isOpen && $0.channelID.hasPrefix("github:") && !$0.isSnoozed && !$0.pendingReview
+        }
+        for todo in open {
+            // threadKey is "github:owner/repo#123" — split off the number.
+            guard let hashIdx = todo.threadKey.lastIndex(of: "#"),
+                  let number = Int(todo.threadKey[todo.threadKey.index(after: hashIdx)...]) else { continue }
+            let repoFullName = String(todo.channelID.dropFirst("github:".count))
+            do {
+                let state = try await github.issueState(repoFullName: repoFullName, number: number)
+                if state == "closed" {
+                    todo.status = TodoStatus.done.rawValue
+                    todo.completedAt = Date()
+                    todo.completionReason = "Closed on GitHub"
+                    todo.updatedAt = Date()
+                    report.autoClosed += 1
+                    Activity.log(.autoDone, todo.title, ctx: ctx)
+                }
+            } catch {
+                report.errors.append("github refresh \(todo.threadKey): \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// DM-type channels (1:1 "D…" and group "G…") have no real threading — every
     /// message is its own "thread root", so they must be deduped by channel, not
     /// by per-message thread key, to avoid one todo per message.
@@ -1208,7 +1322,7 @@ final class SyncWorker {
             }
             var refs: [ThreadRef] = []
             func add(_ key: String, _ name: String, _ lastSeen: String, _ activity: Date, _ src: TodoSource?) {
-                guard !key.hasPrefix("granola:") else { return }
+                guard !key.hasPrefix("granola:"), !key.hasPrefix("github:") else { return }
                 let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
                 guard parts.count == 2 else { return }
                 refs.append(ThreadRef(channelID: parts[0], parentTs: parts[1], channelName: name,
@@ -1387,7 +1501,7 @@ final class SyncWorker {
         if let until = todo.snoozedUntil { return Date() >= until }
         guard let key = todo.snoozeWatchKey else { return true }
         let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2, !key.hasPrefix("granola:") else { return true }
+        guard parts.count == 2, !key.hasPrefix("granola:"), !key.hasPrefix("github:") else { return true }
         guard let replies = try? await fetchThread(channelID: parts[0], parentTs: parts[1]) else { return false }
         let latest = replies.last?.ts ?? "0"
         let baseline = todo.snoozeBaselineTs ?? String(format: "%.6f", todo.updatedAt.timeIntervalSince1970)
