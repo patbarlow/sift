@@ -1518,10 +1518,26 @@ final class SyncWorker {
             guard !issueID.isEmpty else { continue }
             do {
                 let stateType = try await linear.issueStateType(issueID: issueID)
-                if stateType == "completed" {
+                switch stateType {
+                case "completed":
                     close(todo, reason: "Completed in Linear", ctx: ctx, report: &report)
-                } else if stateType == "canceled" {
+                case "canceled":
                     close(todo, reason: "Canceled in Linear", ctx: ctx, report: &report)
+                case "duplicate":
+                    close(todo, reason: "Marked duplicate in Linear", ctx: ctx, report: &report)
+                case "backlog", "triage":
+                    // Deprioritized, not done — archiving (not "close", which
+                    // marks it done) keeps that honest. Matches the same
+                    // reasoning assignedIssues() uses to not pull these in
+                    // the first place: nothing's actually scheduled here.
+                    todo.status = TodoStatus.archived.rawValue
+                    todo.completedAt = Date()
+                    todo.completionReason = "Moved back to \(stateType == "triage" ? "Triage" : "Backlog") in Linear"
+                    todo.updatedAt = Date()
+                    report.archived += 1
+                    Activity.log(.archived, todo.title, ctx: ctx)
+                default:
+                    break
                 }
             } catch {
                 report.errors.append("linear refresh \(todo.threadKey): \(error.localizedDescription)")
