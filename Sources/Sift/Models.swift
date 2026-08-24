@@ -97,16 +97,21 @@ final class Todo {
     var githubAdditions: Int?
     var githubDeletions: Int?
 
+    // Linear-sourced todos only.
+    var linearIsMention: Bool = false
+
     enum SourceKind {
         case slackChannel
         case slackDM
         case granola
         case github
+        case linear
     }
 
     var sourceKind: SourceKind {
         if channelID.hasPrefix("granola:") { return .granola }
         if channelID.hasPrefix("github:") { return .github }
+        if channelID.hasPrefix("linear:") { return .linear }
         if channelID.hasPrefix("D") || channelID.hasPrefix("G") { return .slackDM }
         // Group DMs can have C-prefixed IDs; detect by resolved name pattern
         // (no channel has a comma-separated name like "Alice, Bob").
@@ -114,13 +119,14 @@ final class Todo {
         return .slackChannel
     }
 
-    /// Display label for the source pill (no # for DMs/Granola/GitHub).
+    /// Display label for the source pill (no # for DMs/Granola/GitHub/Linear).
     var sourceLabel: String {
         switch sourceKind {
         case .slackChannel: return "#\(channelName)"
         case .slackDM: return channelName
         case .granola: return channelName
         case .github: return channelName
+        case .linear: return channelName
         }
     }
 
@@ -130,6 +136,7 @@ final class Todo {
         switch sourceKind {
         case .granola: return "Open Granola note"
         case .github: return "Open in GitHub"
+        case .linear: return "Open in Linear"
         case .slackChannel, .slackDM: return "Open in Slack"
         }
     }
@@ -137,6 +144,7 @@ final class Todo {
         switch sourceKind {
         case .granola: return "note.text"
         case .github: return "chevron.left.slash.chevron.right"
+        case .linear: return "circle.grid.2x2"
         case .slackChannel, .slackDM: return "bubble.left"
         }
     }
@@ -239,6 +247,7 @@ final class TodoSource {
     var sourceKind: Todo.SourceKind {
         if channelID.hasPrefix("granola:") { return .granola }
         if channelID.hasPrefix("github:") { return .github }
+        if channelID.hasPrefix("linear:") { return .linear }
         if channelID.hasPrefix("D") || channelID.hasPrefix("G") { return .slackDM }
         if channelName.contains(", ") && !channelName.hasPrefix("#") { return .slackDM }
         return .slackChannel
@@ -247,7 +256,7 @@ final class TodoSource {
     var sourceLabel: String {
         switch sourceKind {
         case .slackChannel: return "#\(channelName)"
-        case .slackDM, .granola, .github: return channelName
+        case .slackDM, .granola, .github, .linear: return channelName
         }
     }
 }

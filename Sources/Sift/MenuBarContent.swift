@@ -1119,6 +1119,8 @@ private struct SingleSourcePill: View {
             IntegrationLogoView(logo: .granola, size: 12)
         case .github:
             IntegrationLogoView(logo: .github, size: 12)
+        case .linear:
+            IntegrationLogoView(logo: .linear, size: 12)
         case .slackChannel, .slackDM:
             IntegrationLogoView(logo: .slack, size: 12)
         }
@@ -1432,6 +1434,7 @@ private func mergedSourceLogo(_ kind: Todo.SourceKind) -> IntegrationLogo {
     switch kind {
     case .granola: return .granola
     case .github: return .github
+    case .linear: return .linear
     case .slackChannel, .slackDM: return .slack
     }
 }
@@ -1440,6 +1443,7 @@ private func mergedSourceOpenTitle(_ kind: Todo.SourceKind) -> String {
     switch kind {
     case .granola: return "Open Granola note"
     case .github: return "Open in GitHub"
+    case .linear: return "Open in Linear"
     case .slackChannel, .slackDM: return "Open in Slack"
     }
 }

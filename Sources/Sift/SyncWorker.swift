@@ -18,6 +18,7 @@ final class SyncWorker {
         var newFromWatchedChannels: Int = 0
         var newFromDMs: Int = 0
         var newFromGitHub: Int = 0
+        var newFromLinear: Int = 0
         var refreshed: Int = 0
         var autoClosed: Int = 0
         var movedInProgress: Int = 0
@@ -34,6 +35,7 @@ final class SyncWorker {
     private let llm: LLMProvider
     private let granola: GranolaClient?
     private let github: GitHubClient?
+    private let linear: LinearClient?
 
     /// Process-wide caches for the duration of a single run.
     private var userNameCache: [String: String] = [:]
@@ -80,6 +82,11 @@ final class SyncWorker {
         } else {
             self.github = nil
         }
+        if let token = Keychain.read(SecretKey.linear), !token.isEmpty {
+            self.linear = LinearClient(token: token)
+        } else {
+            self.linear = nil
+        }
     }
 
     func runOnce() async -> Report {
@@ -99,6 +106,10 @@ final class SyncWorker {
             if github != nil {
                 await scanGitHub(ctx: ctx, report: &report)
                 await refreshGitHubTodos(ctx: ctx, report: &report)
+            }
+            if linear != nil {
+                await scanLinear(ctx: ctx, report: &report)
+                await refreshLinearTodos(ctx: ctx, report: &report)
             }
             try await refreshTracked(ctx: ctx, report: &report)
             // Free timestamp-only pass: retire todos quiet for too long.
@@ -1306,6 +1317,218 @@ final class SyncWorker {
         Activity.log(.autoDone, todo.title, ctx: ctx)
     }
 
+    // MARK: - Linear
+
+    /// Issues assigned to the viewer are unambiguous — same free-relevance
+    /// deal as GitHub's "assigned" reason, no LLM judgment needed. Mentions
+    /// are the opposite: Linear can't tell us whether a mention is actually
+    /// asking the user something or just a passing FYI, so those go through
+    /// an LLM assessment with the full comment thread as context, closer to
+    /// how Slack mentions are triaged than to how GitHub items are.
+    private func scanLinear(ctx: ModelContext, report: inout Report) async {
+        guard let linear else { return }
+
+        do {
+            let issues = try await linear.assignedIssues()
+            for issue in issues {
+                let threadKey = "linear:\(issue.id)"
+                if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
+                if isThreadIgnored(threadKey, ctx: ctx) { continue }
+
+                let summary = (try? await summariseLinearItem(
+                    title: issue.title, description: issue.description,
+                    context: "You're assigned to this issue."
+                )) ?? "You're assigned to this issue in \(issue.teamName)."
+
+                let todo = Todo(
+                    threadKey: threadKey,
+                    title: issue.title,
+                    summary: summary,
+                    classification: TodoClassification.todo.rawValue,
+                    status: TodoStatus.open.rawValue,
+                    channelID: "linear:\(issue.teamKey)",
+                    channelName: issue.teamName,
+                    sourceURL: issue.url,
+                    lastSlackActivity: issue.updatedAt,
+                    lastSeenTs: String(format: "%.6f", issue.updatedAt.timeIntervalSince1970)
+                )
+                ctx.insert(todo)
+                report.newFromLinear += 1
+                Activity.log(.created, todo.title, ctx: ctx)
+            }
+        } catch {
+            report.errors.append("linear assigned issues: \(error.localizedDescription)")
+        }
+
+        // Mentions: cursor-gated on notification time (not per-item ignore)
+        // so a mention the LLM judged "not a question" is never re-assessed
+        // every sync — same reasoning as Slack's mention-search cursor.
+        let cursorKey = "linear_mentions"
+        let cursor = readCursor(key: cursorKey, ctx: ctx).flatMap(Self.parseDate)
+        var latestSeen = cursor ?? .distantPast
+
+        do {
+            let mentions = try await linear.mentionNotifications()
+            for mention in mentions {
+                if let cursor, mention.createdAt <= cursor { continue }
+                if mention.createdAt > latestSeen { latestSeen = mention.createdAt }
+
+                let threadKey = "linear:\(mention.issueID)"
+                if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
+                if isThreadIgnored(threadKey, ctx: ctx) { continue }
+
+                let thread = (try? await linear.comments(issueID: mention.issueID)) ?? []
+
+                guard let assessment = try? await assessLinearMention(
+                    issueTitle: mention.issueTitle,
+                    issueDescription: mention.issueDescription,
+                    mentionCommentBody: mention.commentBody,
+                    thread: thread
+                ), assessment.isQuestion else { continue }
+
+                let todo = Todo(
+                    threadKey: threadKey,
+                    title: mention.issueTitle,
+                    summary: assessment.summary,
+                    classification: TodoClassification.todo.rawValue,
+                    status: TodoStatus.open.rawValue,
+                    channelID: "linear:\(mention.teamKey)",
+                    channelName: mention.teamName,
+                    sourceURL: mention.issueURL,
+                    lastSlackActivity: mention.createdAt,
+                    lastSeenTs: String(format: "%.6f", mention.createdAt.timeIntervalSince1970)
+                )
+                todo.linearIsMention = true
+                ctx.insert(todo)
+                report.newFromLinear += 1
+                Activity.log(.created, todo.title, ctx: ctx)
+            }
+        } catch {
+            report.errors.append("linear mentions: \(error.localizedDescription)")
+        }
+
+        writeCursor(key: cursorKey, value: ISO8601DateFormatter().string(from: latestSeen), ctx: ctx)
+    }
+
+    private static let linearSummariseSystem = """
+    You write a one-sentence summary of a Linear issue for the person it's
+    been matched to — what it's about, in plain terms.
+
+    Return ONLY a JSON object:
+      "summary": one sentence, max ~25 words, second person ("you"/"your").
+
+    Rules:
+    * Base it only on the title/description given — don't invent details.
+    * Say what the work item actually is, not just "this is assigned to
+      you" — that's already implied by how it's presented elsewhere.
+    * No corporate hedging, no "please review at your convenience".
+    * If the description is empty or unhelpful, summarise from the title
+      alone — don't say the description is missing.
+    """
+
+    private func summariseLinearItem(title: String, description: String?, context: String) async throws -> String {
+        let payload = """
+        Context: \(context)
+        Title: \(title)
+
+        Description:
+        \((description ?? "").isEmpty ? "(none)" : String((description ?? "").prefix(2000)))
+        """
+        let json = try await llm.sendForJSON(
+            tier: .fast,
+            system: systemPrompt(Self.linearSummariseSystem),
+            userMessage: payload,
+            maxTokens: 120,
+            temperature: 0.2
+        )
+        guard let summary = json["summary"] as? String, !summary.isEmpty else {
+            throw LinearClient.LinearError.decode("no summary in response")
+        }
+        return summary
+    }
+
+    private struct LinearMentionAssessment {
+        let isQuestion: Bool
+        let summary: String
+    }
+
+    private static let linearMentionAssessSystem = """
+    You decide whether a Linear comment that @mentions the user is actually
+    asking them something — a question, a request, something that needs
+    their input or action — versus a passing/FYI mention that needs nothing
+    back (e.g. "cc @you for visibility", a status update, tagging them out
+    of habit).
+
+    Return ONLY a JSON object:
+      "is_question": true | false
+      "summary": if is_question is true, one sentence (max ~25 words,
+                 second person) capturing what's being asked, grounded in
+                 the actual comment and thread. If false, empty string.
+
+    Rules:
+    * Use the full thread for context — a mention that reads standalone as
+      a question might already be answered later in the thread; a mention
+      that reads neutral might be a direct question given what preceded it.
+    * When genuinely unsure, prefer false — a missed FYI costs nothing, a
+      todo for something the user doesn't actually need to act on is noise.
+    * No corporate hedging in the summary.
+    """
+
+    private func assessLinearMention(
+        issueTitle: String, issueDescription: String?,
+        mentionCommentBody: String?, thread: [LinearClient.Comment]
+    ) async throws -> LinearMentionAssessment {
+        let threadText = thread.prefix(30).map { c in
+            "- \(c.authorName): \(c.body.prefix(500))"
+        }.joined(separator: "\n")
+        let payload = """
+        Issue: \(issueTitle)
+        Issue description:
+        \((issueDescription ?? "").isEmpty ? "(none)" : String((issueDescription ?? "").prefix(1000)))
+
+        The mention appeared in this comment:
+        \((mentionCommentBody ?? "(mentioned in the issue description itself)").prefix(1000))
+
+        Full comment thread (oldest first):
+        \(threadText)
+        """
+        let json = try await llm.sendForJSON(
+            tier: .fast,
+            system: systemPrompt(Self.linearMentionAssessSystem),
+            userMessage: payload,
+            maxTokens: 200,
+            temperature: 0.1
+        )
+        let isQuestion = (json["is_question"] as? Bool) ?? false
+        let summary = (json["summary"] as? String) ?? ""
+        return LinearMentionAssessment(isQuestion: isQuestion, summary: summary)
+    }
+
+    /// Closes Linear-sourced todos whose issue has since moved to
+    /// completed/canceled. Cheap per-item state check, same shape as
+    /// `refreshGitHubTodos`.
+    private func refreshLinearTodos(ctx: ModelContext, report: inout Report) async {
+        guard let linear else { return }
+        let open = ((try? ctx.fetch(FetchDescriptor<Todo>())) ?? []).filter {
+            $0.isOpen && $0.channelID.hasPrefix("linear:") && !$0.isSnoozed && !$0.pendingReview
+        }
+        for todo in open {
+            // threadKey is "linear:<issueID>".
+            let issueID = String(todo.threadKey.dropFirst("linear:".count))
+            guard !issueID.isEmpty else { continue }
+            do {
+                let stateType = try await linear.issueStateType(issueID: issueID)
+                if stateType == "completed" {
+                    close(todo, reason: "Completed in Linear", ctx: ctx, report: &report)
+                } else if stateType == "canceled" {
+                    close(todo, reason: "Canceled in Linear", ctx: ctx, report: &report)
+                }
+            } catch {
+                report.errors.append("linear refresh \(todo.threadKey): \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// DM-type channels (1:1 "D…" and group "G…") have no real threading — every
     /// message is its own "thread root", so they must be deduped by channel, not
     /// by per-message thread key, to avoid one todo per message.
@@ -1442,7 +1665,7 @@ final class SyncWorker {
             }
             var refs: [ThreadRef] = []
             func add(_ key: String, _ name: String, _ lastSeen: String, _ activity: Date, _ src: TodoSource?) {
-                guard !key.hasPrefix("granola:"), !key.hasPrefix("github:") else { return }
+                guard !key.hasPrefix("granola:"), !key.hasPrefix("github:"), !key.hasPrefix("linear:") else { return }
                 let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
                 guard parts.count == 2 else { return }
                 refs.append(ThreadRef(channelID: parts[0], parentTs: parts[1], channelName: name,
@@ -1621,7 +1844,7 @@ final class SyncWorker {
         if let until = todo.snoozedUntil { return Date() >= until }
         guard let key = todo.snoozeWatchKey else { return true }
         let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2, !key.hasPrefix("granola:"), !key.hasPrefix("github:") else { return true }
+        guard parts.count == 2, !key.hasPrefix("granola:"), !key.hasPrefix("github:"), !key.hasPrefix("linear:") else { return true }
         guard let replies = try? await fetchThread(channelID: parts[0], parentTs: parts[1]) else { return false }
         let latest = replies.last?.ts ?? "0"
         let baseline = todo.snoozeBaselineTs ?? String(format: "%.6f", todo.updatedAt.timeIntervalSince1970)
