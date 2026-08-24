@@ -78,11 +78,15 @@ actor LinearClient {
         return AuthedUser(id: resp.data.viewer.id, name: resp.data.viewer.name)
     }
 
-    /// Open issues (not completed/canceled) assigned to the viewer.
+    /// Issues assigned to the viewer that are actually queued up to work on
+    /// — Todo ("unstarted") or In Progress ("started"). Deliberately
+    /// excludes Backlog (not yet prioritized — surfacing it as a todo would
+    /// pressure the user over something nobody's decided to schedule yet),
+    /// Triage, and the terminal states (completed/canceled/duplicate).
     func assignedIssues() async throws -> [Issue] {
         let q = """
         { viewer { assignedIssues(
-            filter: { state: { type: { nin: ["completed", "canceled"] } } },
+            filter: { state: { type: { in: ["unstarted", "started"] } } },
             first: 50
           ) {
             nodes { id identifier title url description updatedAt team { name key } }
@@ -167,7 +171,9 @@ actor LinearClient {
     func comments(issueID: String) async throws -> [Comment] {
         let q = """
         { issue(id: "\(issueID)") {
-            comments(first: 50) { nodes { id body createdAt user { name avatarUrl } } }
+            comments(first: 50) {
+              nodes { id body createdAt user { name avatarUrl } botActor { name } }
+            }
           } }
         """
         struct Resp: Decodable {
@@ -178,14 +184,19 @@ actor LinearClient {
             struct Node: Decodable {
                 let id: String, body: String, createdAt: Date
                 let user: User?
+                let botActor: BotActor?
                 struct User: Decodable { let name: String; let avatarUrl: String? }
+                struct BotActor: Decodable { let name: String }
             }
         }
         let resp: Resp = try await query(q)
         return resp.data.issue.comments.nodes.map {
+            // A comment with no `user` is Linear's own automation (a
+            // workflow note, a GitHub-sync notice, ...) — `botActor.name`
+            // ("Linear", "GitHub") beats a generic "Someone".
             Comment(
                 id: $0.id,
-                authorName: $0.user?.name ?? "Someone",
+                authorName: $0.user?.name ?? $0.botActor?.name ?? "Someone",
                 avatarURL: $0.user?.avatarUrl.flatMap(URL.init(string:)),
                 body: $0.body,
                 createdAt: $0.createdAt

@@ -1347,7 +1347,7 @@ final class SyncWorker {
                     classification: TodoClassification.todo.rawValue,
                     status: TodoStatus.open.rawValue,
                     channelID: "linear:\(issue.teamKey)",
-                    channelName: issue.teamName,
+                    channelName: "\(issue.teamName) · \(issue.identifier)",
                     sourceURL: issue.url,
                     lastSlackActivity: issue.updatedAt,
                     lastSeenTs: String(format: "%.6f", issue.updatedAt.timeIntervalSince1970)
@@ -1393,7 +1393,7 @@ final class SyncWorker {
                     classification: TodoClassification.todo.rawValue,
                     status: TodoStatus.open.rawValue,
                     channelID: "linear:\(mention.teamKey)",
-                    channelName: mention.teamName,
+                    channelName: "\(mention.teamName) · \(mention.issueIdentifier)",
                     sourceURL: mention.issueURL,
                     lastSlackActivity: mention.createdAt,
                     lastSeenTs: String(format: "%.6f", mention.createdAt.timeIntervalSince1970)
