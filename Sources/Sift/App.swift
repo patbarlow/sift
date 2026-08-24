@@ -209,6 +209,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             handleSlackCallback(url)
         } else if url.pathComponents.contains("github") {
             handleGitHubCallback(url)
+        } else if url.pathComponents.contains("linear") {
+            handleLinearCallback(url)
         }
     }
 
@@ -255,6 +257,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Keychain.write(result.token, for: SecretKey.github)
             settings.githubLogin = result.login
             settings.githubUserID = result.userID
+
+            state.refreshConfigured()
+            NSApp.activate(ignoringOtherApps: true)
+            window.show(near: statusItem.button)
+        } catch {
+            state.lastError = "OAuth: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleLinearCallback(_ url: URL) {
+        // Expect: sift://oauth/linear#token=…&name=…&user_id=…&state=…
+        do {
+            let result = try LinearOAuthCoordinator.shared.handleCallback(url)
+            Keychain.write(result.token, for: SecretKey.linear)
+            settings.linearName = result.name
+            settings.linearUserID = result.userID
 
             state.refreshConfigured()
             NSApp.activate(ignoringOtherApps: true)

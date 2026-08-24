@@ -503,6 +503,12 @@ final class AppSettings: ObservableObject {
     @Published var githubUserID: String {
         didSet { UserDefaults.standard.set(githubUserID, forKey: Self.prefix + "githubUserID") }
     }
+    @Published var linearName: String {
+        didSet { UserDefaults.standard.set(linearName, forKey: Self.prefix + "linearName") }
+    }
+    @Published var linearUserID: String {
+        didSet { UserDefaults.standard.set(linearUserID, forKey: Self.prefix + "linearUserID") }
+    }
 
     /// Newline-separated list of names the assistant should treat as the user.
     /// Used in prompts for "is this assigned to me?" detection.
@@ -573,6 +579,8 @@ final class AppSettings: ObservableObject {
         self.granolaConfigured = d.bool(forKey: Self.prefix + "granolaConfigured")
         self.githubLogin = d.string(forKey: Self.prefix + "githubLogin") ?? ""
         self.githubUserID = d.string(forKey: Self.prefix + "githubUserID") ?? ""
+        self.linearName = d.string(forKey: Self.prefix + "linearName") ?? ""
+        self.linearUserID = d.string(forKey: Self.prefix + "linearUserID") ?? ""
         // Default to 60 minute syncs
         let stored = d.integer(forKey: Self.prefix + "syncIntervalMinutes")
         self.syncIntervalMinutes = stored == 0 ? 60 : stored

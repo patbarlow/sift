@@ -164,3 +164,79 @@ final class GitHubOAuthCoordinator: ObservableObject {
         return result
     }
 }
+
+/// Coordinates the Linear OAuth handshake. Same shape as `GitHubOAuthCoordinator`
+/// — opens the worker's `/oauth/linear/start` URL in the user's default
+/// browser, then waits for a `sift://oauth/linear` callback.
+@MainActor
+final class LinearOAuthCoordinator: ObservableObject {
+    static let shared = LinearOAuthCoordinator()
+
+    @Published private(set) var pendingState: String?
+    @Published var lastResult: Result?
+    @Published var inProgress: Bool = false
+
+    struct Result {
+        let token: String
+        let name: String
+        let userID: String
+    }
+
+    enum OAuthError: LocalizedError {
+        case stateMismatch
+        case missingToken
+
+        var errorDescription: String? {
+            switch self {
+            case .stateMismatch: return "OAuth state mismatch — possible CSRF attempt. Try again."
+            case .missingToken: return "OAuth callback was missing a token."
+            }
+        }
+    }
+
+    func start() {
+        let state = UUID().uuidString
+        pendingState = state
+        inProgress = true
+        NSWorkspace.shared.open(Config.linearOAuthStartURL(state: state))
+    }
+
+    func cancel() {
+        pendingState = nil
+        inProgress = false
+    }
+
+    func handleCallback(_ url: URL) throws -> Result {
+        defer {
+            pendingState = nil
+            inProgress = false
+        }
+
+        let fragment = url.fragment ?? ""
+        var items: [String: String] = [:]
+        for pair in fragment.split(separator: "&") {
+            let parts = pair.split(separator: "=", maxSplits: 1).map { String($0) }
+            guard parts.count == 2 else { continue }
+            let key = parts[0].removingPercentEncoding ?? parts[0]
+            let value = parts[1].removingPercentEncoding ?? parts[1]
+            items[key] = value
+        }
+
+        let state = items["state"] ?? ""
+        if let pending = pendingState, pending != state {
+            throw OAuthError.stateMismatch
+        }
+
+        guard let token = items["token"], !token.isEmpty else {
+            throw OAuthError.missingToken
+        }
+
+        let result = Result(
+            token: token,
+            name: items["name"] ?? "",
+            userID: items["user_id"] ?? ""
+        )
+        lastResult = result
+        return result
+    }
+}

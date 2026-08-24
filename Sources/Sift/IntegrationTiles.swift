@@ -15,6 +15,7 @@ enum IntegrationLogo {
     case groq
     case deepseek
     case github
+    case linear
 
     /// Logo for an AI provider.
     static func provider(_ kind: LLMProviderKind) -> IntegrationLogo {
@@ -40,6 +41,7 @@ enum IntegrationLogo {
         case .groq: name = "groq"
         case .deepseek: name = "deepseek"
         case .github: name = dark ? "github-dark" : "github-light"
+        case .linear: name = dark ? "linear-dark" : "linear-light"
         }
         guard let url = Bundle.main.url(forResource: name, withExtension: "svg") else {
             return nil
@@ -200,6 +202,7 @@ struct IntegrationSheet: View {
                     case .slack: SlackIntegrationView()
                     case .granola: GranolaIntegrationView()
                     case .github: GitHubIntegrationView()
+                    case .linear: LinearIntegrationView()
                     }
                 }
                 .padding(20)
@@ -220,6 +223,7 @@ struct IntegrationSheet: View {
         case .slack: return .slack
         case .granola: return .granola
         case .github: return .github
+        case .linear: return .linear
         }
     }
 
@@ -229,6 +233,7 @@ struct IntegrationSheet: View {
         case .slack: return "Slack"
         case .granola: return "Granola"
         case .github: return "GitHub"
+        case .linear: return "Linear"
         }
     }
 
@@ -613,6 +618,47 @@ struct GitHubIntegrationView: View {
         Keychain.delete(SecretKey.github)
         settings.githubLogin = ""
         settings.githubUserID = ""
+        stored = false
+        state.refreshConfigured()
+    }
+}
+
+struct LinearIntegrationView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var settings: AppSettings
+    @State private var stored: Bool = Keychain.read(SecretKey.linear) != nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connects to Linear. Sift reads issues assigned to you and comments that mention you and seem to be asking something — read-only, never posts or comments.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if stored {
+                HStack {
+                    Text("Account").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(settings.linearName.isEmpty ? settings.linearUserID : settings.linearName)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("Connected via Linear OAuth").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(role: .destructive) { disconnect() } label: {
+                        Label("Disconnect", systemImage: "xmark.circle")
+                    }
+                }
+            } else {
+                Button("Connect with Linear") { LinearOAuthCoordinator.shared.start() }
+            }
+        }
+    }
+
+    private func disconnect() {
+        Keychain.delete(SecretKey.linear)
+        settings.linearName = ""
+        settings.linearUserID = ""
         stored = false
         state.refreshConfigured()
     }
