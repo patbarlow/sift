@@ -3,8 +3,8 @@ import SwiftUI
 /// A small, dependency-free renderer for the subset of GitHub-flavoured
 /// markdown that actually shows up in issue/PR bodies and comments:
 /// paragraphs (with inline **bold**/*italic*/`code`/links), headings,
-/// bullet lists, checklists, and fenced code blocks. Not a full CommonMark
-/// implementation — tables, images, and nested lists render as plain text
+/// bullet lists, checklists, tables, and fenced code blocks. Not a full
+/// CommonMark implementation — images and nested lists render as plain text
 /// rather than crash or vanish.
 enum GitHubMarkdown {
     enum Block {
@@ -13,6 +13,7 @@ enum GitHubMarkdown {
         case bulletList([AttributedString])
         case checklist([(checked: Bool, text: AttributedString)])
         case code(String)
+        case table(header: [AttributedString], rows: [[AttributedString]])
     }
 
     static func parse(_ text: String) -> [Block] {
@@ -65,6 +66,24 @@ enum GitHubMarkdown {
                 continue
             }
 
+            // A table is a pipe-row immediately followed by a delimiter row
+            // (the `| --- | --- |` line under the header) — that's the only
+            // thing that reliably tells a table apart from a stray line that
+            // happens to contain a "|".
+            if isTableRow(trimmed), i + 1 < lines.count,
+               isTableDelimiterRow(lines[i + 1].trimmingCharacters(in: .whitespaces)) {
+                let columnCount = max(splitRow(trimmed).count, 1)
+                let header = padded(splitRow(trimmed), to: columnCount).map { inline($0) }
+                i += 2 // header + delimiter
+                var rows: [[AttributedString]] = []
+                while i < lines.count, isTableRow(lines[i].trimmingCharacters(in: .whitespaces)) {
+                    rows.append(padded(splitRow(lines[i].trimmingCharacters(in: .whitespaces)), to: columnCount).map { inline($0) })
+                    i += 1
+                }
+                blocks.append(.table(header: header, rows: rows))
+                continue
+            }
+
             // Paragraph: collect lines until a blank line or the start of a
             // different block type.
             var paraLines: [String] = [raw]
@@ -74,7 +93,8 @@ enum GitHubMarkdown {
                 let nextTrimmed = next.trimmingCharacters(in: .whitespaces)
                 if nextTrimmed.isEmpty || nextTrimmed.hasPrefix("```")
                     || headingLevel(nextTrimmed) != nil
-                    || isBulletLine(nextTrimmed) || isChecklistLine(nextTrimmed) {
+                    || isBulletLine(nextTrimmed) || isChecklistLine(nextTrimmed)
+                    || isTableRow(nextTrimmed) {
                     break
                 }
                 paraLines.append(next)
@@ -112,6 +132,36 @@ enum GitHubMarkdown {
     private static func parseChecklistLine(_ line: String) -> (Bool, String) {
         let checked = line.hasPrefix("- [x] ") || line.hasPrefix("- [X] ")
         return (checked, String(line.dropFirst(6)))
+    }
+
+    private static func isTableRow(_ line: String) -> Bool {
+        line.hasPrefix("|") && line.hasSuffix("|") && line.count > 1
+    }
+
+    /// The `| --- | :---: | ---: |` row under a table header — every cell is
+    /// only dashes and optional alignment colons.
+    private static func isTableDelimiterRow(_ line: String) -> Bool {
+        guard isTableRow(line) else { return false }
+        let cells = splitRow(line)
+        guard !cells.isEmpty else { return false }
+        return cells.allSatisfy { cell in
+            !cell.isEmpty && cell.allSatisfy { $0 == "-" || $0 == ":" }
+        }
+    }
+
+    private static func splitRow(_ line: String) -> [String] {
+        var s = Substring(line)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") { s.removeLast() }
+        return s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// Pads (or truncates) a row to the header's column count — a malformed
+    /// table with a ragged row shouldn't throw off the whole grid's columns.
+    private static func padded(_ cells: [String], to count: Int) -> [String] {
+        if cells.count == count { return cells }
+        if cells.count > count { return Array(cells.prefix(count)) }
+        return cells + Array(repeating: "", count: count - cells.count)
     }
 
     /// Inline styling (bold/italic/code/links) via Foundation's markdown
@@ -188,8 +238,49 @@ struct GitHubMarkdownView: View {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color.primary.opacity(0.06))
                         )
+
+                case .table(let header, let rows):
+                    GitHubMarkdownTable(header: header, rows: rows)
                 }
             }
+        }
+    }
+}
+
+/// A GitHub-flavoured markdown table, rendered as an actual grid rather than
+/// raw `| a | b |` text. Horizontally scrolls instead of clipping if it's
+/// wider than the detail sheet.
+private struct GitHubMarkdownTable: View {
+    let header: [AttributedString]
+    let rows: [[AttributedString]]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .topLeading, horizontalSpacing: 18, verticalSpacing: 7) {
+                GridRow {
+                    ForEach(Array(header.enumerated()), id: \.offset) { _, cell in
+                        Text(cell)
+                            .font(.system(size: 12, weight: .semibold))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                Divider().gridCellColumns(max(header.count, 1))
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    GridRow {
+                        ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                            Text(cell)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color.primary.opacity(0.9))
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.04))
+            )
         }
     }
 }
