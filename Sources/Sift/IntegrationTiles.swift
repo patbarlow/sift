@@ -585,7 +585,10 @@ struct GranolaIntegrationView: View {
 struct GitHubIntegrationView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var settings: AppSettings
-    @State private var stored: Bool = Keychain.read(SecretKey.github) != nil
+
+    // See LinearIntegrationView's `stored` for why this reads settings
+    // rather than a one-shot Keychain read into @State.
+    private var stored: Bool { !settings.githubUserID.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -618,7 +621,6 @@ struct GitHubIntegrationView: View {
         Keychain.delete(SecretKey.github)
         settings.githubLogin = ""
         settings.githubUserID = ""
-        stored = false
         state.refreshConfigured()
     }
 }
@@ -626,7 +628,12 @@ struct GitHubIntegrationView: View {
 struct LinearIntegrationView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var settings: AppSettings
-    @State private var stored: Bool = Keychain.read(SecretKey.linear) != nil
+
+    // Driven by the (already @Published) settings fields rather than a
+    // one-shot Keychain read into @State — the OAuth callback sets both
+    // atomically, so this stays live if the sheet is open when it lands,
+    // instead of only updating the next time the sheet is reopened.
+    private var stored: Bool { !settings.linearUserID.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -659,7 +666,6 @@ struct LinearIntegrationView: View {
         Keychain.delete(SecretKey.linear)
         settings.linearName = ""
         settings.linearUserID = ""
-        stored = false
         state.refreshConfigured()
     }
 }
