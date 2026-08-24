@@ -745,7 +745,7 @@ private struct GitHubCommentRow: View {
     let redacted: Bool
 
     private var avatarURL: URL? {
-        redacted ? nil : URL(string: "https://github.com/\(comment.authorLogin).png")
+        redacted ? nil : comment.avatarURL
     }
 
     var body: some View {

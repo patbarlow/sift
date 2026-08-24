@@ -132,6 +132,7 @@ actor GitHubClient {
     struct Comment: Identifiable, Hashable {
         let id: Int
         let authorLogin: String
+        let avatarURL: URL?
         let body: String
         let createdAt: Date
     }
@@ -189,14 +190,20 @@ actor GitHubClient {
             let body: String?
             let created_at: Date
             let user: User?
-            struct User: Decodable { let login: String }
+            struct User: Decodable { let login: String; let avatar_url: String? }
         }
         let resp: [Resp] = try await get(
             "/repos/\(repoFullName)/issues/\(number)/comments",
             params: [URLQueryItem(name: "per_page", value: "20")]
         )
         return resp.map {
-            Comment(id: $0.id, authorLogin: $0.user?.login ?? "", body: $0.body ?? "", createdAt: $0.created_at)
+            Comment(
+                id: $0.id,
+                authorLogin: $0.user?.login ?? "",
+                avatarURL: $0.user?.avatar_url.flatMap(URL.init(string:)),
+                body: $0.body ?? "",
+                createdAt: $0.created_at
+            )
         }
     }
 
