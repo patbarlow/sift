@@ -1318,16 +1318,32 @@ struct GitHubKindIcon: View {
     let isDraft: Bool
     let mergeableState: String?
 
+    private var isConflicted: Bool { isPullRequest && !isDraft && mergeableState == "dirty" }
+
+    private var icon: String {
+        guard isPullRequest else { return "circle.dot" }
+        if isDraft { return "git.pull.request.draft" }
+        if isConflicted { return "git.merge.conflict" }
+        return "git.pull.request"
+    }
+
     private var color: Color {
         if isDraft { return .secondary }
-        if mergeableState == "dirty" { return .red }
+        if isConflicted { return .red }
         return InProgressBadge.adaptiveGreen
     }
 
+    private var tooltip: String {
+        if !isPullRequest { return "Issue" }
+        if isDraft { return "Draft pull request" }
+        if isConflicted { return "Pull request with merge conflicts" }
+        return "Pull request"
+    }
+
     var body: some View {
-        LucideIcon(sf: isPullRequest ? (isDraft ? "git.pull.request.draft" : "git.pull.request") : "circle.dot", size: 13)
+        LucideIcon(sf: icon, size: 13)
             .foregroundStyle(color)
-            .help(isPullRequest ? (isDraft ? "Draft pull request" : "Pull request") : "Issue")
+            .help(tooltip)
     }
 }
 
