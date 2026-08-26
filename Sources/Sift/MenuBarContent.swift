@@ -1058,9 +1058,9 @@ struct IssueRow: View {
                 if let due = todo.dueDate, todo.isOpen, !todo.isSnoozed { DueBadge(date: due) }
                 if todo.isInProgress && !todo.isSnoozed { InProgressBadge() }
                 if todo.isStale { StaleBadge() }
-                if todo.sourceKind == .github {
-                    if todo.githubMergeableState == "dirty" { GitHubConflictBadge() }
-                    else if todo.githubAwaitingReview { GitHubAwaitingReviewBadge() }
+                if todo.sourceKind == .github && todo.githubAwaitingReview
+                    && todo.githubMergeableState != "dirty" {
+                    GitHubAwaitingReviewBadge()
                 }
                 Spacer(minLength: 0)
             }
@@ -1231,21 +1231,6 @@ struct DueBadge: View {
         .frame(height: 16)
         .background(Capsule().solidTint((dueNow ? Color.red : Color.secondary).opacity(0.14)))
         .help("Deadline picked up from the thread")
-    }
-}
-
-struct GitHubConflictBadge: View {
-    var body: some View {
-        HStack(spacing: 3) {
-            LucideIcon(sf: "git.merge.conflict", size: 9)
-            Text("Conflicts")
-                .font(.system(size: 10, weight: .medium))
-        }
-        .foregroundStyle(Color.red)
-        .padding(.horizontal, 5)
-        .frame(height: 16)
-        .background(Capsule().solidTint(Color.red.opacity(0.14)))
-        .help("This branch has merge conflicts")
     }
 }
 
