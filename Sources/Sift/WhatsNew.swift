@@ -45,19 +45,19 @@ enum WhatsNew {
             showsConnectAction: true
         ),
         WhatsNewEntry(
+            id: "2026-06-granola",
+            date: "2026-06-20",
+            heading: "Granola meeting notes",
+            body: "Action items from your Granola notes come in as todos too, so a commitment made in a meeting doesn't just live in a transcript no one reopens.",
+            heroIcons: [.granola],
+            showsConnectAction: true
+        ),
+        WhatsNewEntry(
             id: "2026-06-slack",
             date: "2026-06-17",
             heading: "Slack triage",
             body: "Sift watches your Slack for threads that actually need something from you and turns them into todos, with the original thread right there for context — not another inbox to check separately.",
             heroIcons: [.slack],
-            showsConnectAction: true
-        ),
-        WhatsNewEntry(
-            id: "2026-06-granola",
-            date: "2026-06-15",
-            heading: "Granola meeting notes",
-            body: "Action items from your Granola notes come in as todos too, so a commitment made in a meeting doesn't just live in a transcript no one reopens.",
-            heroIcons: [.granola],
             showsConnectAction: true
         ),
     ]
