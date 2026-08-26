@@ -64,6 +64,7 @@ enum Lucide {
         // wanted in their Lucide form, no SF Symbol fallback intended.
         "git.branch": "git-branch",
         "git.merge.conflict": "git-merge-conflict",
+        "rocket": "rocket",
     ]
 
     private static var cache: [String: NSImage] = [:]

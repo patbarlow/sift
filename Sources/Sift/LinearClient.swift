@@ -219,6 +219,31 @@ actor LinearClient {
         return resp.data.issue.description
     }
 
+    /// The GitHub PR/issue URL linked to this issue via Linear's own GitHub
+    /// integration, if any — Linear surfaces a synced PR as an `Attachment`
+    /// rather than a dedicated field, so this fetches attachments and
+    /// pattern-matches for a github.com pull/issue URL rather than trusting
+    /// an undocumented `sourceType` value.
+    func linkedGitHubURL(issueID: String) async throws -> URL? {
+        struct Resp: Decodable {
+            let data: Payload
+            struct Payload: Decodable { let issue: IssueData }
+            struct IssueData: Decodable { let attachments: Conn }
+            struct Conn: Decodable { let nodes: [Node] }
+            struct Node: Decodable { let url: String }
+        }
+        let resp: Resp = try await query(
+            "{ issue(id: \"\(issueID)\") { attachments(first: 10) { nodes { url } } } }"
+        )
+        for node in resp.data.issue.attachments.nodes {
+            if node.url.range(of: #"^https://github\.com/[^/]+/[^/]+/(pull|issues)/\d+"#, options: .regularExpression) != nil,
+               let url = URL(string: node.url) {
+                return url
+            }
+        }
+        return nil
+    }
+
     /// Current state (open/completed/canceled) for a tracked issue, used to
     /// detect closures without re-running the full assigned-issues query.
     func issueStateType(issueID: String) async throws -> String {

@@ -589,7 +589,7 @@ struct TodoDetailSheet: View {
     /// The Slack thread in its own rounded container: a header (channel name +
     /// Open in Slack) over the messages.
     private var threadContainer: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 IntegrationLogoView(logo: .slack, size: 14)
                 Text(todo.channelName.redacting(settings.redactionEnabled))
@@ -646,7 +646,7 @@ struct TodoDetailSheet: View {
     /// The GitHub issue/PR in its own rounded container: repo + Open in
     /// GitHub over the diff stat (PRs only), body, and comments.
     private var githubContainer: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 IntegrationLogoView(logo: .github, size: 14)
                 Text(todo.channelName.redacting(settings.redactionEnabled))
@@ -715,6 +715,7 @@ struct TodoDetailSheet: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -838,7 +839,7 @@ extension TodoDetailSheet {
     /// over the description and comment thread. Issue descriptions/comments
     /// are markdown, same as GitHub's, so this reuses `GitHubMarkdownView`.
     fileprivate var linearContainer: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 IntegrationLogoView(logo: .linear, size: 14)
                 Text(todo.channelName.redacting(settings.redactionEnabled))
@@ -857,6 +858,24 @@ extension TodoDetailSheet {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
+            if let githubURL = linearLoader.linkedGitHubURL {
+                Divider().opacity(0.5)
+                Button { NSWorkspace.shared.open(githubURL) } label: {
+                    HStack(spacing: 6) {
+                        IntegrationLogoView(logo: .github, size: 12)
+                        Text("Also linked to a GitHub PR")
+                            .font(.system(size: 11, weight: .medium))
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
             Divider().opacity(0.5)
             linearBody
                 .padding(.horizontal, 12)
@@ -904,6 +923,7 @@ extension TodoDetailSheet {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -937,6 +957,7 @@ private struct LinearCommentRow: View {
 final class LinearDetailLoader: ObservableObject {
     @Published var description: String?
     @Published var comments: [LinearClient.Comment] = []
+    @Published var linkedGitHubURL: URL?
     @Published var loading = true
     @Published var error: String?
 
@@ -960,13 +981,16 @@ final class LinearDetailLoader: ObservableObject {
             return
         }
         let client = LinearClient(token: token)
-        // Concurrent — comments don't depend on the description fetch.
+        // Concurrent — none of these three depend on each other.
         async let commentsResult: [LinearClient.Comment] = (try? await client.comments(issueID: issueID)) ?? []
+        async let linkedGitHubResult: URL? = try? await client.linkedGitHubURL(issueID: issueID)
         do {
             description = try await client.description(issueID: issueID)
             comments = await commentsResult
+            linkedGitHubURL = await linkedGitHubResult
         } catch {
             comments = await commentsResult
+            linkedGitHubURL = await linkedGitHubResult
             self.error = "\(error.localizedDescription)"
         }
         loading = false

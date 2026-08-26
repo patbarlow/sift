@@ -97,6 +97,7 @@ struct MenuBarContent: View {
     let onClose: () -> Void
     let onSnap: (WindowSnapAction) -> Void
     let onOpenSettings: () -> Void
+    let onOpenWhatsNew: () -> Void
 
     var body: some View {
         // ZStack + ignoresSafeArea so the *content* (not just the background)
@@ -139,7 +140,8 @@ struct MenuBarContent: View {
             HeaderBar(
                 onClose: onClose,
                 onSnap: onSnap,
-                onOpenSettings: onOpenSettings
+                onOpenSettings: onOpenSettings,
+                onOpenWhatsNew: onOpenWhatsNew
             )
             // Left inset clears the macOS traffic lights with breathing room
             // before the first tab. The header sizes to its content (no fixed
@@ -703,6 +705,7 @@ struct HeaderBar: View {
     let onClose: () -> Void
     let onSnap: (WindowSnapAction) -> Void
     let onOpenSettings: () -> Void
+    let onOpenWhatsNew: () -> Void
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -714,6 +717,7 @@ struct HeaderBar: View {
             if state.isSyncing {
                 SiftSpinner(dot: 2.2, spacing: 2)
             }
+            WhatsNewButton(action: onOpenWhatsNew)
             NavMenu(onSnap: onSnap, onOpenSettings: onOpenSettings)
         }
     }
@@ -836,6 +840,42 @@ struct HeaderIconButton: View {
         }
         .buttonStyle(.plain)
         .help(help)
+        .onHover { h in
+            hovering = h
+            if h { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+        }
+    }
+}
+
+/// Rocket icon in the header — opens the What's New feed. Shows a red dot
+/// when there's an entry the user hasn't seen yet.
+struct WhatsNewButton: View {
+    @EnvironmentObject var settings: AppSettings
+    let action: () -> Void
+    @State private var hovering = false
+
+    private var hasUnseen: Bool {
+        guard let latest = WhatsNew.latestID else { return false }
+        return settings.lastSeenWhatsNewID != latest
+    }
+
+    var body: some View {
+        Button(action: action) {
+            LucideIcon(sf: "rocket", size: 13)
+                .foregroundStyle(hovering ? Color.primary : Color.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .overlay(alignment: .topTrailing) {
+                    if hasUnseen {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 6, height: 6)
+                            .offset(x: -2, y: 2)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .help("What's new")
         .onHover { h in
             hovering = h
             if h { NSCursor.pointingHand.push() } else { NSCursor.pop() }

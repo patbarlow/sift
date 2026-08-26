@@ -509,6 +509,11 @@ final class AppSettings: ObservableObject {
     @Published var linearUserID: String {
         didSet { UserDefaults.standard.set(linearUserID, forKey: Self.prefix + "linearUserID") }
     }
+    /// The newest What's New entry id the user has opened the feed with.
+    /// Drives the rocket button's unread dot — see `WhatsNew.swift`.
+    @Published var lastSeenWhatsNewID: String {
+        didSet { UserDefaults.standard.set(lastSeenWhatsNewID, forKey: Self.prefix + "lastSeenWhatsNewID") }
+    }
 
     /// Newline-separated list of names the assistant should treat as the user.
     /// Used in prompts for "is this assigned to me?" detection.
@@ -581,6 +586,7 @@ final class AppSettings: ObservableObject {
         self.githubUserID = d.string(forKey: Self.prefix + "githubUserID") ?? ""
         self.linearName = d.string(forKey: Self.prefix + "linearName") ?? ""
         self.linearUserID = d.string(forKey: Self.prefix + "linearUserID") ?? ""
+        self.lastSeenWhatsNewID = d.string(forKey: Self.prefix + "lastSeenWhatsNewID") ?? ""
         // Default to 60 minute syncs
         let stored = d.integer(forKey: Self.prefix + "syncIntervalMinutes")
         self.syncIntervalMinutes = stored == 0 ? 60 : stored
