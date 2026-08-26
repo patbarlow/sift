@@ -79,7 +79,6 @@ extension AppSettings {
 /// link multiple Slack threads and/or a Granola meeting), so the list is
 /// organised by lifecycle stage rather than by source.
 enum MainTab: String, CaseIterable, Identifiable {
-    case review = "Review"
     case todos = "Todos"
     case stale = "Stale"
     case completed = "Completed"
@@ -127,8 +126,6 @@ struct MenuBarContent: View {
             ArchiveScrollView(archived: true)
         case .snoozed:
             SnoozedScrollView()
-        case .review:
-            ReviewScrollView()
         case .activity:
             ActivityScrollView()
         case .whatsNew:
@@ -189,9 +186,12 @@ struct TodosScrollView: View {
     }
 
     var visible: [Todo] {
-        // Stale tab shows the quiet-but-active items; Todos shows the rest.
-        let active = openTodos.filter { !$0.isSnoozed && !$0.pendingReview }
-        let base = tab == .stale ? active.filter(\.isStale) : active.filter { !$0.isStale }
+        // Stale tab shows the quiet-but-active items (including parked ones);
+        // Todos shows the live, ball-in-your-court rest. Waiting items live in
+        // the Snoozed tab until they go stale.
+        let active = openTodos.filter { !$0.isSnoozed }
+        let base = tab == .stale ? active.filter(\.isStale)
+                                 : active.filter { !$0.isStale && !$0.isWaiting }
         // High-priority first; recency breaks ties (the fetch is date-sorted,
         // but make the tiebreak explicit rather than relying on sort stability).
         return base.sorted {
@@ -205,6 +205,20 @@ struct TodosScrollView: View {
             VStack(alignment: .leading, spacing: 18) {
                 if visible.isEmpty && !state.isSyncing {
                     emptyState
+                } else if tab == .stale {
+                    // The Stale tab has its own meaningful split — who owes the
+                    // next move — regardless of the user's grouping preference.
+                    ForEach(staleGroups, id: \.title) { section in
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(section.title)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .textCase(.uppercase)
+                            VStack(alignment: .leading, spacing: 14) {
+                                ForEach(section.todos) { IssueRow(todo: $0) }
+                            }
+                        }
+                    }
                 } else if settings.groupingMode == .none {
                     VStack(alignment: .leading, spacing: 14) {
                         ForEach(visible) { todo in
@@ -250,6 +264,7 @@ struct TodosScrollView: View {
                 switch todo.statusEnum {
                 case .inProgress: return "In progress"
                 case .open: return "Open"
+                case .waiting: return "Waiting on others"
                 case .done: return "Done"
                 case .archived: return "Archived"
                 }
@@ -261,7 +276,7 @@ struct TodosScrollView: View {
             switch mode {
             case .channel: return a.localizedStandardCompare(b) == .orderedAscending
             case .status:
-                let order = ["In progress": 0, "Open": 1, "Done": 2]
+                let order = ["In progress": 0, "Open": 1, "Waiting on others": 2, "Done": 3]
                 return (order[a] ?? 99) < (order[b] ?? 99)
             case .createdDate, .updatedDate:
                 return DateBucket.sortKey(for: a) < DateBucket.sortKey(for: b)
@@ -269,6 +284,15 @@ struct TodosScrollView: View {
             }
         }
         return sectionKeys.map { GroupedSection(title: $0, todos: buckets[$0] ?? []) }
+    }
+
+    /// Stale items split by who owes the next move: yours (open/in-progress)
+    /// versus parked on someone else (waiting).
+    private var staleGroups: [GroupedSection] {
+        [
+            GroupedSection(title: "Waiting on you", todos: visible.filter(\.isOpen)),
+            GroupedSection(title: "Waiting on others", todos: visible.filter(\.isWaiting)),
+        ].filter { !$0.todos.isEmpty }
     }
 
     private var emptyState: some View {
@@ -291,127 +315,6 @@ struct TodosScrollView: View {
 
 }
 
-// MARK: - Archive (completed todos)
-
-/// Suggestions the app isn't confident enough to apply on its own — grouped
-/// by type, each accepted or declined inline.
-struct ReviewScrollView: View {
-    @EnvironmentObject var state: AppState
-    @Query private var all: [Todo]
-
-    private var byKind: [(ReviewKind, [Todo])] {
-        let flagged = all.filter(\.needsReview)
-        return [ReviewKind.forYou, .merge, .done].compactMap { kind in
-            let items = flagged.filter { $0.reviewKindEnum == kind }
-                .sorted { $0.reviewConfidence > $1.reviewConfidence }
-            return items.isEmpty ? nil : (kind, items)
-        }
-    }
-
-    private func primaryTitle(for todo: Todo) -> String? {
-        guard let key = todo.reviewMergeIntoKey else { return nil }
-        return all.first { $0.threadKey == key }?.title
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if byKind.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Nothing to review.")
-                            .font(.system(.title3, design: .serif).italic())
-                        Text("When Sift is unsure whether something's yours, a duplicate, or done, it'll ask you here.")
-                            .font(.callout).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    ForEach(byKind, id: \.0) { kind, items in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(kind.sectionTitle)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary).textCase(.uppercase)
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(items) { todo in
-                                    ReviewRow(todo: todo, mergeInto: primaryTitle(for: todo))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            .padding(.bottom, 22)
-        }
-        .scrollIndicators(.hidden)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct ReviewRow: View {
-    let todo: Todo
-    let mergeInto: String?
-    @EnvironmentObject var state: AppState
-    @EnvironmentObject var settings: AppSettings
-    @State private var hovering = false
-
-    private var icon: String {
-        switch todo.reviewKindEnum {
-        case .forYou: return "person.crop.circle.badge.questionmark"
-        case .merge: return "arrow.triangle.merge"
-        case .done: return "checkmark.circle"
-        case .none: return "questionmark"
-        }
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(todo.title.redacting(settings.redactionEnabled))
-                    .font(settings.titleFont())
-                    .fixedSize(horizontal: false, vertical: true)
-                if let mergeInto, todo.reviewKindEnum == .merge {
-                    Text("Merge into “\(mergeInto.redacting(settings.redactionEnabled))”")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                if let reason = todo.reviewReason, !reason.isEmpty {
-                    Text(reason.redacting(settings.redactionEnabled))
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Text("\(Int(todo.reviewConfidence * 100))% confident")
-                    .font(.system(size: 10)).foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 6)
-            HStack(spacing: 4) {
-                SiftButton(variant: .secondary, iconOnly: true) { state.acceptReview(todo) } content: {
-                    LucideIcon(sf: "checkmark", size: 13)
-                        .foregroundStyle(InProgressBadge.adaptiveGreen)
-                }
-                .help("Accept")
-                SiftButton(variant: .secondary, iconOnly: true) { state.declineReview(todo) } content: {
-                    LucideIcon(sf: "xmark", size: 13)
-                        .foregroundStyle(.secondary)
-                }
-                .help("Decline")
-            }
-            .opacity(hovering ? 1 : 0)
-        }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(hovering ? 0.06 : 0.03))
-        )
-        .onHover { hovering = $0 }
-        .animation(.easeInOut(duration: 0.12), value: hovering)
-    }
-}
-
 /// Parked (snoozed) todos, waiting on a reply or a date.
 struct SnoozedScrollView: View {
     @EnvironmentObject var state: AppState
@@ -427,17 +330,24 @@ struct SnoozedScrollView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                let snoozed = openTodos.filter(\.isSnoozed)
-                if snoozed.isEmpty {
+            VStack(alignment: .leading, spacing: 18) {
+                // Parked on someone else (status), vs deliberately snoozed by the
+                // user (overlay). Stale waiting items move to the Stale tab.
+                let waiting = openTodos.filter { $0.isWaiting && !$0.isStale }
+                    .sorted { $0.lastSlackActivity > $1.lastSlackActivity }
+                let snoozedByYou = openTodos.filter(\.isSnoozed)
+                    .sorted { $0.lastSlackActivity > $1.lastSlackActivity }
+                if waiting.isEmpty && snoozedByYou.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Nothing snoozed.")
+                        Text("Nothing parked.")
                             .font(.system(.title3, design: .serif).italic())
-                        Text("Right-click a todo → Snooze to park it until a reply or a date.")
+                        Text("Items waiting on someone else land here, as do todos you snooze (right-click → Snooze).")
                             .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } else {
-                    ForEach(snoozed) { IssueRow(todo: $0) }
+                    section("Waiting on others", waiting)
+                    section("Snoozed by you", snoozedByYou)
                 }
             }
             .padding(.horizontal, 16)
@@ -446,6 +356,20 @@ struct SnoozedScrollView: View {
         }
         .scrollIndicators(.hidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func section(_ title: String, _ todos: [Todo]) -> some View {
+        if !todos.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary).textCase(.uppercase)
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(todos) { IssueRow(todo: $0) }
+                }
+            }
+        }
     }
 }
 
@@ -630,10 +554,11 @@ struct ArchivedRow: View {
                                      : InProgressBadge.adaptiveGreen.opacity(0.85))
                     .frame(width: 16)
                     .padding(.trailing, 6)
-                Text(todo.title.redacting(settings.redactionEnabled))
+                Text(SlackText.inlineCodeStyled(todo.displayTitle.redacting(settings.redactionEnabled), font: .system(.body, design: .monospaced)))
                     .font(settings.titleFont())
                     .foregroundStyle(Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
+                if todo.autoCompleted { AutoCompletedBadge() }
                 Spacer(minLength: 0)
                 if let c = todo.completedAt {
                     Text(relative(c))
@@ -728,14 +653,12 @@ struct HeaderTabs: View {
     @EnvironmentObject var state: AppState
     @Query private var all: [Todo]
 
-    private static let primary: [MainTab] = [.todos, .snoozed, .stale]
+    private static let primary: [MainTab] = [.todos, .snoozed, .stale, .completed]
     // These live in the menu, but surface as a tab while you're on them.
-    private static let browse: [MainTab] = [.completed, .archived, .activity, .whatsNew]
+    private static let browse: [MainTab] = [.archived, .activity, .whatsNew]
 
     private var tabs: [MainTab] {
-        var t: [MainTab] = []
-        if count(.review) > 0 || state.mainTab == .review { t.append(.review) }
-        t += Self.primary
+        var t: [MainTab] = Self.primary
         if Self.browse.contains(state.mainTab) { t.append(state.mainTab) }
         return t
     }
@@ -761,12 +684,11 @@ struct HeaderTabs: View {
 
     private func count(_ tab: MainTab) -> Int {
         switch tab {
-        case .review: return all.filter(\.needsReview).count
-        case .todos: return all.filter { $0.isOpen && !$0.isStale && !$0.isSnoozed && !$0.pendingReview }.count
-        case .stale: return all.filter { $0.isOpen && $0.isStale && !$0.isSnoozed && !$0.pendingReview }.count
+        case .todos: return all.filter { $0.isOpen && !$0.isStale && !$0.isSnoozed }.count
+        case .stale: return all.filter { $0.isStale && !$0.isSnoozed }.count
         case .completed: return all.filter { $0.statusEnum == .done }.count
         case .archived: return all.filter { $0.statusEnum == .archived }.count
-        case .snoozed: return all.filter { $0.isSnoozed && !$0.pendingReview }.count
+        case .snoozed: return all.filter { $0.isSnoozed || ($0.isWaiting && !$0.isStale) }.count
         case .activity: return 0
         case .whatsNew: return 0
         }
@@ -792,10 +714,6 @@ struct NavMenu: View {
             LucideIcon(sf: "line.3.horizontal", size: 16)
         } content: { dismiss in
             SiftMenuHeader(title: "Browse")
-            SiftMenuItem(title: "Completed", systemImage: "checkmark.circle",
-                         checked: state.mainTab == .completed, shortcut: "O C") {
-                state.mainTab = .completed; dismiss()
-            }
             SiftMenuItem(title: "Archived", systemImage: "archivebox",
                          checked: state.mainTab == .archived, shortcut: "O A") {
                 state.mainTab = .archived; dismiss()
@@ -945,6 +863,12 @@ struct IssueRow: View {
                 state.markDone(todo); dismiss()
             }
 
+            if todo.isStale {
+                SiftMenuItem(title: "Revive", systemImage: "arrow.up.circle") {
+                    state.reviveFromStale(todo); dismiss()
+                }
+            }
+
             if todo.isSnoozed {
                 SiftMenuItem(title: "Wake now", systemImage: "bell") {
                     state.unsnooze(todo); dismiss()
@@ -1050,11 +974,12 @@ struct IssueRow: View {
                         mergeableState: todo.githubMergeableState
                     )
                 }
-                Text(todo.title.redacting(settings.redactionEnabled))
+                Text(SlackText.inlineCodeStyled(todo.displayTitle.redacting(settings.redactionEnabled), font: .system(.body, design: .monospaced)))
                     .font(settings.titleFont())
                     .foregroundStyle(Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let label = todo.snoozeLabel { SnoozeBadge(label: label) }
+                if todo.isWaiting { WaitingBadge() }
                 if let due = todo.dueDate, todo.isOpen, !todo.isSnoozed { DueBadge(date: due) }
                 if todo.isInProgress && !todo.isSnoozed { InProgressBadge() }
                 if todo.isStale { StaleBadge() }
@@ -1069,7 +994,7 @@ struct IssueRow: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 if !todo.summary.isEmpty {
-                    Text(todo.displaySummary.redacting(settings.redactionEnabled))
+                    Text(SlackText.inlineCodeStyled(todo.displaySummary.redacting(settings.redactionEnabled), font: .system(.callout, design: .monospaced)))
                         .font(settings.summaryFont())
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1184,6 +1109,40 @@ struct StaleBadge: View {
         .frame(height: 16)
         .background(Capsule().solidTint(Color.orange.opacity(0.16)))
         .help("No activity for over \(Int(Todo.staleAfterDays)) days — will archive at \(Int(Todo.archiveAfterDays))")
+    }
+}
+
+struct AutoCompletedBadge: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "sparkles").font(.system(size: 8, weight: .semibold))
+            Text("Auto-completed").font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(InProgressBadge.adaptiveGreen)
+        .padding(.horizontal, 5)
+        .frame(height: 16)
+        .background(Capsule().solidTint(InProgressBadge.adaptiveGreen.opacity(0.16)))
+        .help("Closed automatically by sync, not by you")
+    }
+}
+
+struct WaitingBadge: View {
+    static let adaptiveBlue = Color(NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .vibrantDark]) != nil
+            ? NSColor(red: 0.45, green: 0.66, blue: 0.95, alpha: 1)
+            : NSColor(red: 0.20, green: 0.40, blue: 0.72, alpha: 1)
+    })
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "hourglass").font(.system(size: 8, weight: .semibold))
+            Text("Waiting").font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(Self.adaptiveBlue)
+        .padding(.horizontal, 5)
+        .frame(height: 16)
+        .background(Capsule().solidTint(Self.adaptiveBlue.opacity(0.16)))
+        .help("Waiting on someone else's reply")
     }
 }
 

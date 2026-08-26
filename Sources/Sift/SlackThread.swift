@@ -66,8 +66,8 @@ final class ThreadLoader: ObservableObject {
     @Published var loading = true
     @Published var error: String?
 
-    private let channelID: String
-    private let parentTs: String
+    private var channelID: String
+    private var parentTs: String
 
     /// Workspace custom emoji (name → image URL). Workspace-wide and stable, so
     /// fetch once per app run and reuse across threads.
@@ -78,8 +78,13 @@ final class ThreadLoader: ObservableObject {
         self.parentTs = parentTs
     }
 
-    func load() async {
+    /// Load (or switch to) a thread. Pass a new channel/ts to view a different
+    /// merged source.
+    func load(channelID: String? = nil, parentTs: String? = nil) async {
+        if let channelID { self.channelID = channelID }
+        if let parentTs { self.parentTs = parentTs }
         loading = true
+        messages = []
         error = nil
         guard let token = Keychain.read(SecretKey.slack) else {
             error = "Slack isn't connected."
@@ -306,19 +311,83 @@ enum SlackText {
 
     static func attributed(_ raw: String, names: [String: String]) -> AttributedString {
         var out = AttributedString()
-        var idx = raw.startIndex
-        while idx < raw.endIndex {
-            if raw[idx] == "<", let close = raw[idx...].firstIndex(of: ">") {
-                let inner = String(raw[raw.index(after: idx)..<close])
-                out.append(renderAngle(inner, names: names))
-                idx = raw.index(after: close)
+        let chars = Array(raw)
+        var i = 0
+        var plainStart = 0
+        func flushPlain(_ end: Int) {
+            if plainStart < end { out.append(formatInline(String(chars[plainStart..<end]))) }
+        }
+        while i < chars.count {
+            let c = chars[i]
+            // Code spans win over Slack auto-links, so `<mailto:x@y|x@y>` inside
+            // backticks renders as literal code, not a link.
+            if c == "`", let close = nextIndex(of: "`", in: chars, after: i) {
+                flushPlain(i)
+                out.append(codeSegment(codeInnerText(String(chars[(i + 1)..<close]))))
+                i = close + 1; plainStart = i
+            } else if c == "<", let close = nextIndex(of: ">", in: chars, after: i) {
+                flushPlain(i)
+                out.append(renderAngle(String(chars[(i + 1)..<close]), names: names))
+                i = close + 1; plainStart = i
             } else {
-                let next = raw[raw.index(after: idx)...].firstIndex(of: "<") ?? raw.endIndex
-                out.append(formatInline(String(raw[idx..<next])))
-                idx = next
+                i += 1
             }
         }
-        out.styleInlineCode(size: 12.5)
+        flushPlain(chars.count)
+        return out
+    }
+
+    private static func nextIndex(of ch: Character, in chars: [Character], after i: Int) -> Int? {
+        var j = i + 1
+        while j < chars.count { if chars[j] == ch { return j }; j += 1 }
+        return nil
+    }
+
+    /// Shared style for inline `code` — the same tinted background as fenced
+    /// code blocks, monospaced at the SAME size as the surrounding text (pass
+    /// the surrounding font's monospaced variant so it doesn't render larger).
+    static func codeSegment(_ inner: String, font: Font = .system(size: 13, design: .monospaced)) -> AttributedString {
+        var seg = AttributedString(inner)
+        seg.font = font
+        seg.foregroundColor = Color.primary.opacity(0.85)
+        seg.backgroundColor = Color.primary.opacity(0.06)
+        return seg
+    }
+
+    /// The display text of inline code, unwrapping a Slack auto-link (e.g. an
+    /// emailed address arrives as `<mailto:x@y|x@y>`).
+    private static func codeInnerText(_ s: String) -> String {
+        var t = s
+        if t.hasPrefix("<"), t.hasSuffix(">") {
+            let body = String(t.dropFirst().dropLast())
+            let parts = body.split(separator: "|", maxSplits: 1).map(String.init)
+            t = parts.count > 1 ? parts[1] : (parts.first ?? body)
+            if t.hasPrefix("mailto:") { t = String(t.dropFirst("mailto:".count)) }
+        }
+        return unescape(t)
+    }
+
+    /// Style `code` spans in plain (non-Slack) text — todo titles and summaries.
+    /// Pass the surrounding text's font so code matches its size.
+    static func inlineCodeStyled(_ text: String, font: Font) -> AttributedString {
+        guard text.contains("`") else { return AttributedString(text) }
+        var out = AttributedString()
+        let chars = Array(text)
+        var i = 0
+        var plainStart = 0
+        func flush(_ end: Int) {
+            if plainStart < end { out.append(AttributedString(String(chars[plainStart..<end]))) }
+        }
+        while i < chars.count {
+            if chars[i] == "`", let close = nextIndex(of: "`", in: chars, after: i) {
+                flush(i)
+                out.append(codeSegment(String(chars[(i + 1)..<close]), font: font))
+                i = close + 1; plainStart = i
+            } else {
+                i += 1
+            }
+        }
+        flush(chars.count)
         return out
     }
 
@@ -356,9 +425,10 @@ enum SlackText {
         return a
     }
 
-    /// Apply `*bold*`, `_italic_`, `~strike~`, `\`code\`` to a plain span and
-    /// unescape entities. Markers must hug their content (no inner whitespace)
-    /// and the opener must sit on a word boundary, so `2 * 3` stays literal.
+    /// Apply `*bold*`, `_italic_`, `~strike~` to a plain span and unescape
+    /// entities. Markers must hug their content (no inner whitespace) and the
+    /// opener must sit on a word boundary, so `2 * 3` stays literal. (Inline
+    /// `code` is handled earlier in `attributed()`.)
     private static func formatInline(_ span: String) -> AttributedString {
         let chars = Array(span)
         var out = AttributedString()
@@ -374,8 +444,7 @@ enum SlackText {
                let close = closer(chars, open: i, marker: c) {
                 flush()
                 let inner = unescape(String(chars[(i + 1)..<close]))
-                // Don't emojify inside inline code — it's meant to be literal.
-                var seg = AttributedString(intent == .code ? inner : emojify(inner))
+                var seg = AttributedString(emojify(inner))
                 seg.inlinePresentationIntent = intent
                 out.append(seg)
                 i = close + 1
@@ -393,7 +462,6 @@ enum SlackText {
         case "*": return .stronglyEmphasized
         case "_": return .emphasized
         case "~": return .strikethrough
-        case "`": return .code
         default: return nil
         }
     }
@@ -443,6 +511,34 @@ struct TodoDetailSheet: View {
     @StateObject private var loader: ThreadLoader
     @EnvironmentObject var settings: AppSettings
     @State private var contentHeight: CGFloat = 0
+    @State private var selectedSource = 0
+
+    /// A Slack thread backing this todo — the primary plus any merged sources.
+    struct Source: Identifiable {
+        let id: String          // threadKey
+        let label: String       // channel name
+        let channelID: String
+        let parentTs: String
+        let url: URL?
+    }
+
+    /// All Slack sources (primary first, then merged by merge order). Granola,
+    /// GitHub, and Linear sources are excluded — those render in their own
+    /// container, not as a Slack thread.
+    private var slackSources: [Source] {
+        var out: [Source] = []
+        func add(_ key: String, _ label: String, _ url: URL?, _ kind: Todo.SourceKind) {
+            guard kind == .slackChannel || kind == .slackDM else { return }
+            let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return }
+            out.append(Source(id: key, label: label, channelID: parts[0], parentTs: parts[1], url: url))
+        }
+        add(todo.threadKey, todo.channelName, todo.sourceURL, todo.sourceKind)
+        for s in todo.extraSources.sorted(by: { $0.mergedAt < $1.mergedAt }) {
+            add(s.threadKey, s.channelName, s.sourceURL, s.sourceKind)
+        }
+        return out
+    }
 
     /// Keep the sheet inside the window, and let it hug short content. The body
     /// (everything below the fixed title) scrolls past `maxBodyHeight`;
@@ -510,8 +606,9 @@ struct TodoDetailSheet: View {
                 .accessibilityHidden(true)
         }
         .task {
-            if isSlack { await loader.load() }
-            else if isGitHub { await githubLoader.load() }
+            // Slack loads itself inside `threadContainer` (`.task(id: current.id)`)
+            // so switching between merged sources reloads the right thread.
+            if isGitHub { await githubLoader.load() }
             else if isLinear { await linearLoader.load() }
         }
     }
@@ -542,7 +639,7 @@ struct TodoDetailSheet: View {
     /// Fixed header: just the title (up to two lines, then truncated), centred
     /// vertically. Closing is via click-outside or Esc — no close button.
     private var header: some View {
-        Text(todo.title.redacting(settings.redactionEnabled))
+        Text(SlackText.inlineCodeStyled(todo.displayTitle.redacting(settings.redactionEnabled), font: .system(size: 16, design: .monospaced)))
             .font(.system(size: 16, weight: .semibold, design: settings.theme.fontDesign))
             .foregroundStyle(Color.primary)
             .lineLimit(2)
@@ -557,7 +654,7 @@ struct TodoDetailSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if !todo.summary.isEmpty {
-                    Text(todo.displaySummary.redacting(settings.redactionEnabled))
+                    Text(SlackText.inlineCodeStyled(todo.displaySummary.redacting(settings.redactionEnabled), font: .system(size: 13, design: .monospaced)))
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -587,18 +684,31 @@ struct TodoDetailSheet: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// The Slack thread in its own rounded container: a header (channel name +
-    /// Open in Slack) over the messages.
+    /// The Slack thread in its own rounded container: a header (source switcher
+    /// when there's more than one merged source + Open in Slack) over messages.
     private var threadContainer: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let sources = slackSources
+        let index = min(selectedSource, sources.count - 1)
+        let current = sources[index]
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 IntegrationLogoView(logo: .slack, size: 14)
-                Text(todo.channelName.redacting(settings.redactionEnabled))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if sources.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(Array(sources.enumerated()), id: \.offset) { i, s in
+                                sourcePill(s, selected: i == index) { selectedSource = i }
+                            }
+                        }
+                    }
+                } else {
+                    Text(current.label.redacting(settings.redactionEnabled))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 8)
-                if let url = todo.sourceURL {
+                if let url = current.url {
                     SiftButton(variant: .secondary) { NSWorkspace.shared.open(url) } content: {
                         HStack(spacing: 5) {
                             IntegrationLogoView(logo: .slack, size: 13)
@@ -622,6 +732,21 @@ struct TodoDetailSheet: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+        // Load the selected source (fires on appear and whenever you switch).
+        .task(id: current.id) { await loader.load(channelID: current.channelID, parentTs: current.parentTs) }
+    }
+
+    private func sourcePill(_ source: Source, selected: Bool, _ tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            Text(source.label.redacting(settings.redactionEnabled))
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(selected ? Color.themeAccent.opacity(0.18) : Color.primary.opacity(0.06)))
+                .foregroundStyle(selected ? Color.themeAccent : Color.secondary)
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder

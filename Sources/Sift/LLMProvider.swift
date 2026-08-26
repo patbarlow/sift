@@ -23,6 +23,16 @@ protocol LLMProvider: Sendable {
                      maxTokens: Int?,
                      temperature: Double) async throws -> [String: Any]
 
+    /// JSON with an optional response schema. Providers that support structured
+    /// outputs (Anthropic) constrain the response to `schema`; others ignore it
+    /// and fall back to parsing free text.
+    func sendForJSON(tier: LLMTier,
+                     system: String,
+                     userMessage: String,
+                     maxTokens: Int?,
+                     temperature: Double,
+                     schema: [String: Any]?) async throws -> [String: Any]
+
     func extractJSON(from text: String) throws -> [String: Any]
 }
 
@@ -41,6 +51,18 @@ extension LLMProvider {
             temperature: temperature
         )
         return try extractJSON(from: raw)
+    }
+
+    /// Default: providers without structured-output support ignore the schema
+    /// and parse free text (Anthropic overrides this to constrain the response).
+    func sendForJSON(tier: LLMTier,
+                     system: String,
+                     userMessage: String,
+                     maxTokens: Int?,
+                     temperature: Double,
+                     schema: [String: Any]?) async throws -> [String: Any] {
+        try await sendForJSON(tier: tier, system: system, userMessage: userMessage,
+                              maxTokens: maxTokens, temperature: temperature)
     }
 
     /// Extracts a JSON object from model output. Tolerates fenced code blocks
@@ -69,8 +91,10 @@ extension LLMProvider {
             throw LLMError.decode("unbalanced JSON in response: \(text.prefix(200))")
         }
         let blob = String(cleaned[open...close])
+        // try? so malformed JSON surfaces as a clear LLMError.decode rather than
+        // a raw JSONSerialization error ("data … isn't in the correct format").
         guard let data = blob.data(using: .utf8),
-              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw LLMError.decode("could not parse JSON: \(blob.prefix(200))")
         }
         return obj
@@ -136,7 +160,7 @@ enum LLMProviderKind: String, CaseIterable, Identifiable {
 
     var defaultSmartModel: String {
         switch self {
-        case .anthropic: return "claude-sonnet-4-5"
+        case .anthropic: return "claude-sonnet-5"
         case .openai: return "gpt-4o"
         case .gemini: return "gemini-2.5-pro"
         case .groq: return "llama-3.3-70b-versatile"
@@ -230,5 +254,10 @@ struct RoutingLLM: LLMProvider {
     func send(tier: LLMTier, system: String, userMessage: String, maxTokens: Int?, temperature: Double) async throws -> String {
         let p = tier == .fast ? fast : smart
         return try await p.send(tier: tier, system: system, userMessage: userMessage, maxTokens: maxTokens, temperature: temperature)
+    }
+
+    func sendForJSON(tier: LLMTier, system: String, userMessage: String, maxTokens: Int?, temperature: Double, schema: [String: Any]?) async throws -> [String: Any] {
+        let p = tier == .fast ? fast : smart
+        return try await p.sendForJSON(tier: tier, system: system, userMessage: userMessage, maxTokens: maxTokens, temperature: temperature, schema: schema)
     }
 }

@@ -77,6 +77,12 @@ final class Todo {
     var snoozedUntil: Date?
     var snoozeWatchKey: String?
     var snoozeBaselineTs: String?
+    // Set when the user manually wakes an auto-snoozed (waiting-on-others) todo,
+    // so the assessor won't keep re-parking it.
+    var autoSnoozeOptOut: Bool = false
+    // True when the sync closed/archived this itself (vs. the user marking it
+    // done) — drives the "Auto-completed" pill in the Completed list.
+    var autoCompleted: Bool = false
     // Deadline extracted from the thread ("I'll do it tomorrow", "by Friday").
     // Once this day arrives, the todo is treated as high priority.
     var dueDate: Date?
@@ -435,8 +441,31 @@ extension Todo {
         }
         return result.replacingOccurrences(of: "{due}", with: phrase)
     }
-    var displaySummary: String { fillingDates(summary) }
-    var displayPriorityReason: String? { priorityReason.map { fillingDates($0) } }
+
+    /// The summariser model sometimes appends a stray closing quote after the
+    /// final sentence (e.g. `…on your end.'`). Strip an unmatched trailing quote
+    /// without touching apostrophes inside words or balanced quoted phrases.
+    static func trimStrayQuote(_ text: String) -> String {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let doubles: Set<Character> = ["\"", "\u{201C}", "\u{201D}"]
+        let singles: Set<Character> = ["'", "\u{2018}", "\u{2019}", "`"]
+        while let last = t.last {
+            if doubles.contains(last) {
+                // Only strip when unmatched (odd count) — leaves `"lk_solved"` intact.
+                guard t.filter({ doubles.contains($0) }).count % 2 == 1 else { break }
+                t.removeLast()
+            } else if singles.contains(last), let prev = t.dropLast().last, ".!?".contains(prev) {
+                // A single quote trailing sentence punctuation is stray, not a word's apostrophe.
+                t.removeLast()
+            } else { break }
+            t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return t
+    }
+
+    var displayTitle: String { Todo.trimStrayQuote(fillingDates(title)) }
+    var displaySummary: String { Todo.trimStrayQuote(fillingDates(summary)) }
+    var displayPriorityReason: String? { priorityReason.map { Todo.trimStrayQuote(fillingDates($0)) } }
     var classificationEnum: TodoClassification {
         TodoClassification(rawValue: classification) ?? .todo
     }
@@ -446,6 +475,14 @@ extension Todo {
     var isOpen: Bool {
         statusEnum == .open || statusEnum == .inProgress
     }
+
+    /// The next move is someone else's — parked but still tracked. A pure
+    /// status, distinct from the snooze overlay.
+    var isWaiting: Bool { statusEnum == .waiting }
+
+    /// Everything still being tracked (not done/archived) — the set that can
+    /// go stale, be swept, or be refreshed.
+    var isActive: Bool { isOpen || isWaiting }
 
     /// Days of inactivity after which an active todo is flagged stale, and
     /// after which a stale todo is auto-archived.
@@ -457,8 +494,10 @@ extension Todo {
     var activityClock: Date { lastActivityAt ?? lastSlackActivity }
 
     /// Active but quiet for a week — still tracked and revivable, just flagged.
+    /// Applies to waiting items too: a parked item whose reply never came goes
+    /// cold like any other.
     var isStale: Bool {
-        guard isOpen else { return false }
+        guard isActive else { return false }
         return Date().timeIntervalSince(activityClock) > Self.staleAfterDays * 86400
     }
 
@@ -481,6 +520,7 @@ extension Todo {
 enum TodoStatus: String {
     case open
     case inProgress = "in_progress"
+    case waiting
     case done
     case archived
 }
@@ -516,7 +556,7 @@ final class ActivityEvent {
 }
 
 enum ActivityKind: String {
-    case created, review, merged, snoozed, woke, autoDone, manualDone, reopened, archived, accepted, declined, unmerged
+    case created, review, merged, snoozed, woke, autoDone, manualDone, reopened, archived, accepted, declined, unmerged, parked
 
     var verb: String {
         switch self {
@@ -532,6 +572,7 @@ enum ActivityKind: String {
         case .accepted: return "Accepted suggestion"
         case .declined: return "Declined suggestion"
         case .unmerged: return "Unmerged"
+        case .parked: return "Waiting on others"
         }
     }
 
@@ -548,6 +589,7 @@ enum ActivityKind: String {
         case .accepted: return "checkmark"
         case .declined: return "xmark"
         case .unmerged: return "arrow.uturn.backward"
+        case .parked: return "hourglass"
         }
     }
 }

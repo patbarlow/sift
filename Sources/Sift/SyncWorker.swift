@@ -16,7 +16,6 @@ final class SyncWorker {
     struct Report: Sendable {
         var newMentions: Int = 0
         var newFromWatchedChannels: Int = 0
-        var newFromDMs: Int = 0
         var newFromGitHub: Int = 0
         var newFromLinear: Int = 0
         var refreshed: Int = 0
@@ -94,11 +93,11 @@ final class SyncWorker {
         var report = Report()
         let ctx = ModelContext(container)
         loadMemoryContext(ctx: ctx)
+        backfillAutoCompleted(ctx: ctx)
 
         do {
             try await scanMentions(ctx: ctx, report: &report)
             try await scanWatchedChannels(ctx: ctx, report: &report)
-            try await scanDMs(ctx: ctx, report: &report)
             try await scanParticipantThreads(ctx: ctx, report: &report)
             if granola != nil {
                 try await scanGranolaMeetings(ctx: ctx, report: &report)
@@ -119,7 +118,7 @@ final class SyncWorker {
             archiveStaleTodos(ctx: ctx, report: &report)
             // Only cluster when this run actually added todos — avoids
             // re-running an expensive LLM pass over an unchanged list.
-            let addedThisRun = report.newMentions + report.newFromWatchedChannels + report.newFromDMs
+            let addedThisRun = report.newMentions + report.newFromWatchedChannels
             if addedThisRun > 0 {
                 await consolidateOpenTodos(ctx: ctx, report: &report)
             }
@@ -328,12 +327,13 @@ final class SyncWorker {
     private func archiveStaleTodos(ctx: ModelContext, report: inout Report) {
         let all = (try? ctx.fetch(FetchDescriptor<Todo>())) ?? []
         let now = Date()
-        for todo in all where todo.isOpen && !todo.pendingReview {
+        for todo in all where todo.isActive {
             let inactiveDays = now.timeIntervalSince(todo.activityClock) / 86400
             guard inactiveDays >= Todo.archiveAfterDays else { continue }
             todo.status = TodoStatus.archived.rawValue
             todo.completedAt = now
             todo.completionReason = "Archived — no activity for \(Int(Todo.archiveAfterDays)) days"
+            todo.autoCompleted = true
             todo.updatedAt = now
             report.archived += 1; Activity.log(.archived, todo.title, ctx: ctx)
         }
@@ -364,24 +364,20 @@ final class SyncWorker {
         }()
 
         var latestTs: String = cursor
-        var seenDMChannels: Set<String> = []
         for match in matches {
             if match.user == settings.slackUserID { continue }
             if (match.text ?? "").isEmpty { continue }
             if ignoredIDs.contains(match.channel.id) { continue }
             if compareTs(match.ts, latestTs) > 0 { latestTs = match.ts }
 
-            // A DM is one conversation, not one-todo-per-message.
-            let isDM = Self.isDMChannel(match.channel.id)
-            if isDM {
-                if seenDMChannels.contains(match.channel.id) { continue }
-                if openTodoExists(channelID: match.channel.id, ctx: ctx) { continue }
-            }
+            // DMs are not ingested — flat conversations have no thread
+            // boundaries, so a DM todo resurfaced stale/unrelated asks.
+            if Self.isDMChannel(match.channel.id) { continue }
 
             let parentTs = match.threadParentTs
             let threadKey = "\(match.channel.id):\(parentTs)"
             if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
-            if routeToMergedWorkItem(threadKey: threadKey, ctx: ctx, report: &report) { continue }
+            if await routeToMergedWorkItem(threadKey: threadKey, ctx: ctx, report: &report) { continue }
 
             do {
                 let resolved = await resolveChannelName(
@@ -397,8 +393,7 @@ final class SyncWorker {
                     ctx: ctx
                 ) else { continue }
                 if outcome.mergedInto == nil {
-                    ctx.insert(outcome.todo); Activity.log(outcome.todo.pendingReview ? .review : .created, outcome.todo.title, ctx: ctx)
-                    if isDM { seenDMChannels.insert(match.channel.id) }
+                    ctx.insert(outcome.todo); Activity.log(.created, outcome.todo.title, ctx: ctx)
                     report.newMentions += 1
                     if outcome.todo.statusEnum == .inProgress {
                         report.movedInProgress += 1
@@ -443,7 +438,7 @@ final class SyncWorker {
 
                 let threadKey = "\(channel.channelID):\(msg.ts)"
                 if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
-                if routeToMergedWorkItem(threadKey: threadKey, ctx: ctx, report: &report) { continue }
+                if await routeToMergedWorkItem(threadKey: threadKey, ctx: ctx, report: &report) { continue }
 
                 do {
                     guard let outcome = try await ingestCandidate(
@@ -455,7 +450,7 @@ final class SyncWorker {
                         ctx: ctx
                     ) else { continue }
                     if outcome.mergedInto == nil {
-                        ctx.insert(outcome.todo); Activity.log(outcome.todo.pendingReview ? .review : .created, outcome.todo.title, ctx: ctx)
+                        ctx.insert(outcome.todo); Activity.log(.created, outcome.todo.title, ctx: ctx)
                         report.newFromWatchedChannels += 1
                         if outcome.todo.statusEnum == .inProgress {
                             report.movedInProgress += 1
@@ -471,73 +466,6 @@ final class SyncWorker {
 
     // MARK: - Ingest: direct messages
 
-    /// Scan 1:1 and group DMs for incoming asks. The mention search and
-    /// participant search don't surface DMs, so without this an inbound DM
-    /// (where the user is neither @mentioned nor has replied yet) is never tracked.
-    /// Requires `im:read` / `mpim:read` to list conversations.
-    private func scanDMs(ctx: ModelContext, report: inout Report) async throws {
-        let dms: [SlackClient.DMChannel]
-        do {
-            dms = try await slack.listDMs()
-        } catch {
-            report.errors.append("dm list: \(error.localizedDescription)")
-            return
-        }
-        for dm in dms {
-            let cursorKey = "dm:\(dm.id)"
-            let cursor = readCursor(key: cursorKey, ctx: ctx) ?? defaultSlackTs()
-            let messages: [SlackClient.Message]
-            do {
-                messages = try await slack.conversationHistory(channelID: dm.id, after: cursor)
-            } catch {
-                // Closed / inaccessible DMs report channel_not_found — benign,
-                // just skip them rather than surfacing a scary error.
-                if !"\(error.localizedDescription)".contains("channel_not_found") {
-                    report.errors.append("dm history: \(error.localizedDescription)")
-                }
-                continue
-            }
-
-            // A DM is one flat conversation — model it as a single todo rather
-            // than one per message. Advance the cursor past everything seen,
-            // and only ingest if there's a new inbound message AND no open todo
-            // already tracks this DM (its refresh handles ongoing updates).
-            let inbound = messages
-                .filter { !$0.isFromBot && $0.user != settings.slackUserID }
-                .filter { ($0.thread_ts == nil || $0.thread_ts == $0.ts) }
-                .sorted { compareTs($0.ts, $1.ts) < 0 }
-            if let latest = messages.map(\.ts).max(by: { compareTs($0, $1) < 0 }) {
-                writeCursor(key: cursorKey, value: latest, ctx: ctx)
-            }
-            guard let firstAsk = inbound.first else { continue }
-            if openTodoExists(channelID: dm.id, ctx: ctx) { continue }
-
-            let threadKey = "\(dm.id):\(firstAsk.ts)"
-            if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
-            if routeToMergedWorkItem(threadKey: threadKey, ctx: ctx, report: &report) { continue }
-            do {
-                let resolved = await resolveChannelName(channelID: dm.id, fallback: nil)
-                guard let outcome = try await ingestCandidate(
-                    threadKey: threadKey,
-                    channelID: dm.id,
-                    channelName: resolved,
-                    parentTs: firstAsk.ts,
-                    fallbackPermalink: nil,
-                    ctx: ctx
-                ) else { continue }
-                if outcome.mergedInto == nil {
-                    ctx.insert(outcome.todo); Activity.log(outcome.todo.pendingReview ? .review : .created, outcome.todo.title, ctx: ctx)
-                    report.newFromDMs += 1
-                    if outcome.todo.statusEnum == .inProgress {
-                        report.movedInProgress += 1
-                    }
-                }
-            } catch {
-                report.errors.append("ingest dm: \(error.localizedDescription)")
-            }
-        }
-    }
-
     /// Shared ingest pipeline. Fetches the full thread, resolves names,
     /// assesses status, and either creates a todo (open / in_progress) or
     /// returns nil (skip / already done).
@@ -552,7 +480,8 @@ final class SyncWorker {
                                  parentTs: String,
                                  fallbackPermalink: URL?,
                                  ctx: ModelContext) async throws -> IngestOutcome? {
-        let replies = try await fetchThread(channelID: channelID, parentTs: parentTs)
+        let dmBound = dmUpperBound(channelID: channelID, afterTs: parentTs, ctx: ctx)
+        let replies = try await fetchThread(channelID: channelID, parentTs: parentTs, upTo: dmBound)
 
         // Slack search often omits thread_ts on reply matches, so the caller's
         // key can point at a reply rather than the thread root — which once
@@ -575,68 +504,68 @@ final class SyncWorker {
             channelName: channelName,
             existingTitle: nil
         )
+        // Single confidence bar — no review queue. Skip/done aren't tracked, and
+        // below the bar we don't surface it; at or above it becomes a real todo
+        // (auto-close cleans it up later if it turns out not to be yours).
         switch assessment.status {
         case .skip, .done:
             return nil
-        case .open, .inProgress:
-            // Too unsure it's the user's → don't even surface it.
-            if assessment.forYouConfidence < 0.45 { return nil }
-            let summary = try await summariseThread(
-                replies: resolved,
-                channelName: channelName,
-                classification: assessment.classification,
-                due: assessment.due
-            )
-
-            // Note: cross-thread consolidation is intentionally disabled. The
-            // LLM matched on "same customer" rather than "same work item",
-            // collapsing every new thread for an active customer into one
-            // existing todo and suppressing new todos entirely. The threadKey
-            // dedup below already prevents true same-thread duplicates. Proper
-            // same-work-item / cross-source merging will return as a dedicated
-            // feature with a much stricter matcher.
-
-            let permalink = (try? await slack.chatPermalink(channelID: channelID, messageTs: rootTs))
-                ?? fallbackPermalink
-
-            let lastTs = resolved.last?.ts ?? rootTs
-            let todo = Todo(
-                threadKey: canonicalKey,
-                title: summary.title,
-                summary: summary.summary,
-                classification: assessment.classification.rawValue,
-                status: assessment.status == .inProgress ? TodoStatus.inProgress.rawValue : TodoStatus.open.rawValue,
-                channelID: channelID,
-                channelName: channelName,
-                sourceURL: permalink,
-                lastSlackActivity: SlackClient.dateFromTs(lastTs) ?? Date(),
-                lastSeenTs: lastTs
-            )
-            todo.priority = assessment.priority.rawValue
-            todo.priorityReason = assessment.priorityReason
-            todo.dueDate = assessment.due
-            todo.customer = await deriveCustomer(channelName: channelName, replies: resolved)
-            todo.participantsNote = await participantsNote(resolved)
-            // Middling confidence it's yours → hold it in the review queue
-            // rather than dropping it straight into the list.
-            if assessment.forYouConfidence < 0.75 {
-                todo.pendingReview = true
-                todo.reviewKind = ReviewKind.forYou.rawValue
-                todo.reviewConfidence = assessment.forYouConfidence
-                todo.reviewReason = assessment.forYouReason ?? assessment.note
-                    ?? "Not sure this is yours to action."
-            }
-            return IngestOutcome(todo: todo, mergedInto: nil)
+        case .open, .inProgress, .waiting:
+            if assessment.forYouConfidence < Self.createBar { return nil }
         }
+
+        // Note: cross-thread consolidation is intentionally disabled at ingest.
+        // The threadKey dedup above prevents same-thread duplicates; same-work
+        // cross-source merging happens post-hoc via the stricter matcher.
+        let summary = try await summariseThread(
+            replies: resolved,
+            channelName: channelName,
+            classification: assessment.classification,
+            due: assessment.due
+        )
+        let permalink = (try? await slack.chatPermalink(channelID: channelID, messageTs: rootTs))
+            ?? fallbackPermalink
+        let lastTs = resolved.last?.ts ?? rootTs
+        let storedStatus: TodoStatus = assessment.status == .inProgress ? .inProgress
+            : assessment.status == .waiting ? .waiting : .open
+        let todo = Todo(
+            threadKey: canonicalKey,
+            title: summary.title,
+            summary: summary.summary,
+            classification: assessment.classification.rawValue,
+            status: storedStatus.rawValue,
+            channelID: channelID,
+            channelName: channelName,
+            sourceURL: permalink,
+            lastSlackActivity: SlackClient.dateFromTs(lastTs) ?? Date(),
+            lastSeenTs: lastTs
+        )
+        todo.priority = assessment.priority.rawValue
+        todo.priorityReason = assessment.priorityReason
+        todo.dueDate = assessment.due
+        todo.customer = await deriveCustomer(channelName: channelName, replies: resolved)
+        todo.participantsNote = await participantsNote(resolved)
+        // Waiting on someone else is a first-class status (parked but visible in
+        // Snoozed → "Waiting on others"), not an auto-snooze.
+        if storedStatus == .waiting {
+            Activity.log(.parked, todo.title, detail: "waiting on someone else", ctx: ctx)
+        }
+        return IngestOutcome(todo: todo, mergedInto: nil)
     }
 
     // MARK: - Consolidation
 
+    /// Minimum "is this yours?" confidence to create a todo at all. There's no
+    /// review queue; below this we skip it (re-ingested later if it gains
+    /// signal), at or above it becomes a real todo. Favours recall — borderline
+    /// items that don't pan out get cleaned by auto-close.
+    static let createBar = 0.6
+
     /// Largest group the clustering pass will merge in one go. A genuine work
-    /// item rarely spans more than a handful of threads; a bigger group almost
-    /// always means the model fell back to grouping by customer (the failure
+    /// item rarely spans more than 2–3 threads; a bigger group almost always
+    /// means the model fell back to grouping by customer/people (the failure
     /// mode that previously suppressed all new todos), so we skip it.
-    private static let maxMergeGroupSize = 6
+    private static let maxMergeGroupSize = 3
 
     private static let clusterSystem = """
     You group a person's todos into distinct WORK ITEMS so duplicates collapse
@@ -651,6 +580,9 @@ final class SyncWorker {
 
     Keep todos SEPARATE when they are merely RELATED. Related is not the same:
     - Same customer or project, different task → SEPARATE.
+    - Same people/contacts involved (the same teammate, the same customer
+      contact) → SEPARATE unless the deliverable is identical. Shared people are
+      NOT evidence of the same work item.
     - Different bugs, features, or asks → SEPARATE, even within one thread.
     - One follows from or depends on the other but is its own piece of work →
       SEPARATE.
@@ -659,6 +591,17 @@ final class SyncWorker {
       "#ext-subscriber-<customer>" channel names the customer) to tell them
       apart. A DM or ticket from one customer's contact is never the same work
       item as another customer's thread, even if the topic looks similar.
+
+    Worked example — these are THREE separate work items, NOT one, even though
+    every thread is the same customer (Halter) with the same people:
+    - "Fix numbered-list rendering in the Halter workflow"
+    - "Confirm the assignee / how to hand off to the Lorikeet agent"
+    - "Re-enable the FAQ workflow after safety checks"
+    Same customer + same people + adjacent topics is NOT one deliverable.
+
+    The test is strict: only merge if you can name the ONE concrete artifact,
+    bug, or decision both todos are about. If the most specific thing they share
+    is a customer, a channel, a person, or a theme, keep them SEPARATE.
 
     When unsure, keep them separate. Over-merging is worse than missing a merge:
     merged todos share one open/closed state, so a wrong merge makes finished
@@ -678,10 +621,17 @@ final class SyncWorker {
     work item — the same deliverable, bug, or ask — such that finishing one
     finishes them all.
 
-    Sharing a customer, project, channel, or theme is NOT enough; that is
-    "related", which must stay separate. Tasks that merely depend on or follow
-    from each other are also separate. If they involve DIFFERENT customers or
-    different external people/companies, they are NOT the same — score near 0.
+    Sharing a customer, project, channel, theme, or the same people is NOT
+    enough; that is "related", which must stay separate. Tasks that merely
+    depend on or follow from each other are also separate. If they involve
+    DIFFERENT customers or different external people/companies, they are NOT the
+    same — score near 0.
+
+    Your "reason" MUST name the single concrete artifact, bug, or decision all
+    the todos are about (e.g. "all fix the same numbered-list rendering bug"). If
+    you cannot name one specific shared deliverable — if the most specific thing
+    they share is a customer, channel, person, or theme — they are NOT the same;
+    score below 0.5.
 
     Return ONLY JSON: { "confidence": 0.0-1.0, "reason": "one line" }
     "confidence" = how sure they're the SAME work item: ~1 = certainly the same,
@@ -693,12 +643,13 @@ final class SyncWorker {
     /// reports merges, and is reversible (see unmerge in the UI).
     private func consolidateOpenTodos(ctx: ModelContext, report: inout Report) async {
         let open = ((try? ctx.fetch(FetchDescriptor<Todo>())) ?? [])
-            .filter { $0.isOpen && !$0.excludeFromAutoMerge && !$0.isSnoozed && !$0.pendingReview }
+            .filter { $0.isOpen && !$0.excludeFromAutoMerge && !$0.isSnoozed }
         guard open.count >= 2 else { return }
 
         let listing = open.enumerated().map { i, t in
             let src = t.sourcePills.map(\.label).joined(separator: ", ")
-            return "[\(i)] \(t.title)\n    customer: \(t.customer ?? "internal")\n    source: \(src)\n    \(t.summary.prefix(300))"
+            let reason = (t.priorityReason?.isEmpty == false) ? "\n    why it matters: \(t.priorityReason!)" : ""
+            return "[\(i)] deliverable: \(t.title)\n    customer: \(t.customer ?? "internal")\n    source: \(src)\(reason)\n    detail: \(t.summary)"
         }.joined(separator: "\n\n")
 
         let json: [String: Any]
@@ -734,7 +685,7 @@ final class SyncWorker {
             let label = (group["work_item"] as? String) ?? ""
             let memberDesc = members.map { t in
                 let src = t.sourcePills.map(\.label).joined(separator: ", ")
-                return "- \(t.title) (customer: \(t.customer ?? "internal")) [\(src)]: \(t.summary.prefix(300))"
+                return "- deliverable: \(t.title) (customer: \(t.customer ?? "internal")) [\(src)]\n  detail: \(t.summary)"
             }.joined(separator: "\n")
             let verdict: [String: Any]
             do {
@@ -751,7 +702,10 @@ final class SyncWorker {
             }
             let mergeConfidence = (verdict["confidence"] as? Double)
                 ?? (verdict["confidence"] as? NSNumber)?.doubleValue ?? 0
-            if mergeConfidence < 0.5 { continue }   // not the same work
+            // Only auto-merge when confident it's the same work. No review queue:
+            // borderline stays separate — the safer default, since over-merging
+            // (gluing distinct work under one title) is the worse failure.
+            if mergeConfidence < 0.9 { continue }
 
             // Prefer an already-established work item (one that has absorbed
             // sources) as the anchor, then the earliest-created. This keeps the
@@ -763,19 +717,10 @@ final class SyncWorker {
                 return $0.createdAt < $1.createdAt
             }.first!
 
-            // Middling confidence → suggest the merge for review instead of
-            // doing it. Flag each other member pointing at the primary.
-            if mergeConfidence < 0.8 {
-                let reason = (verdict["reason"] as? String) ?? "Looks like the same work as \"\(primary.title)\"."
-                for todo in members where todo !== primary
-                    && todo.reviewKindEnum == nil && !todo.excludeFromAutoMerge {
-                    todo.reviewKind = ReviewKind.merge.rawValue; Activity.log(.review, todo.title, detail: "possible duplicate", ctx: ctx)
-                    todo.reviewMergeIntoKey = primary.threadKey
-                    todo.reviewConfidence = mergeConfidence
-                    todo.reviewReason = reason
-                }
-                continue
-            }
+            // Don't let a primary keep absorbing across runs — a real work item
+            // spans a handful of threads, not 18. Once it's at the cap, leave the
+            // rest separate rather than growing a mega-bundle.
+            guard primary.extraSources.count < Self.maxMergeGroupSize else { continue }
 
             for todo in members where todo !== primary {
                 let source = TodoSource(
@@ -1658,7 +1603,6 @@ final class SyncWorker {
 
         // Dedup by thread parent.
         var seenThreads: Set<String> = []
-        var seenDMChannels: Set<String> = []
         var latestTs: String = cursor
         for match in matches {
             if compareTs(match.ts, latestTs) > 0 { latestTs = match.ts }
@@ -1666,16 +1610,12 @@ final class SyncWorker {
             let threadKey = "\(match.channel.id):\(parentTs)"
             if !seenThreads.insert(threadKey).inserted { continue }
 
-            // A DM is one conversation, not one-todo-per-message.
-            let isDM = Self.isDMChannel(match.channel.id)
-            if isDM {
-                if seenDMChannels.contains(match.channel.id) { continue }
-                if openTodoExists(channelID: match.channel.id, ctx: ctx) { continue }
-            }
+            // DMs are not ingested (see scanMentions).
+            if Self.isDMChannel(match.channel.id) { continue }
 
             // If a todo already exists, refresh pass will handle it.
             if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
-            if routeToMergedWorkItem(threadKey: threadKey, ctx: ctx, report: &report) { continue }
+            if await routeToMergedWorkItem(threadKey: threadKey, ctx: ctx, report: &report) { continue }
 
             do {
                 let resolved = await resolveChannelName(
@@ -1691,8 +1631,7 @@ final class SyncWorker {
                     ctx: ctx
                 ) else { continue }
                 if outcome.mergedInto == nil {
-                    ctx.insert(outcome.todo); Activity.log(outcome.todo.pendingReview ? .review : .created, outcome.todo.title, ctx: ctx)
-                    if isDM { seenDMChannels.insert(match.channel.id) }
+                    ctx.insert(outcome.todo); Activity.log(.created, outcome.todo.title, ctx: ctx)
                     report.newMentions += 1
                     if outcome.todo.statusEnum == .inProgress {
                         report.movedInProgress += 1
@@ -1726,9 +1665,10 @@ final class SyncWorker {
         }
 
         for todo in open {
-            // Pending-review "for you" suggestions stay static until the user
-            // accepts or declines them.
-            if todo.pendingReview { continue }
+            // DMs are no longer tracked — don't refresh existing DM todos either,
+            // so unrelated new DM chat can't resurface them. They age out via the
+            // stale/archive sweep.
+            if Self.isDMChannel(todo.channelID) { continue }
 
             // Snoozed: parked until a wake condition. Don't assess until then.
             if todo.isSnoozed {
@@ -1768,7 +1708,8 @@ final class SyncWorker {
 
             let replies: [SlackClient.Message]
             do {
-                replies = try await fetchThread(channelID: channelID, parentTs: parentTs)
+                let dmBound = dmUpperBound(channelID: channelID, afterTs: parentTs, ctx: ctx)
+                replies = try await fetchThread(channelID: channelID, parentTs: parentTs, upTo: dmBound)
             } catch {
                 report.errors.append("replies(\(todo.title.prefix(40))): \(error.localizedDescription)")
                 continue
@@ -1776,6 +1717,12 @@ final class SyncWorker {
 
             let lastTs = replies.last?.ts ?? active.lastSeen
             let hasNewMessages = compareTs(lastTs, active.lastSeen) > 0
+
+            // Waiting items are parked on someone else's move — only re-assess
+            // when the thread actually advances (or a forced sync). Skipping the
+            // periodic 12h re-check keeps quiet parked items from burning LLM
+            // calls; the archive sweep retires them if they go truly cold.
+            if todo.statusEnum == .waiting && !hasNewMessages && !force { continue }
 
             // Re-assess if: (a) new messages in thread, or (b) todo has been
             // open/in_progress for 12+ hours since last assessment. This
@@ -1811,6 +1758,7 @@ final class SyncWorker {
                     let reason = assessment.note?.isEmpty == false
                         ? assessment.note! : "Closed — not an action for you"
                     todo.completionReason = reason
+                    todo.autoCompleted = true
                     ctx.insert(TodoComment(todo: todo, body: reason, isAutoTriage: true))
                     report.autoClosed += 1; Activity.log(.autoDone, todo.title, ctx: ctx)
                 }
@@ -1819,22 +1767,16 @@ final class SyncWorker {
                 if !wasDone {
                     let reason = assessment.note?.isEmpty == false
                         ? assessment.note! : "Auto-resolved by sync"
-                    // Confident it's resolved → close. Unsure → surface in
-                    // Review instead of silently closing (unless recently
-                    // declined). Too unsure → leave it alone.
-                    let recentlyDeclined = todo.reviewDismissedAt.map {
-                        Date().timeIntervalSince($0) < 7 * 86400
-                    } ?? false
-                    if assessment.doneConfidence >= 0.75 || recentlyDeclined {
+                    // Confident it's resolved → close. Otherwise leave it open
+                    // (no review queue) — it'll close when it's confidently done
+                    // or age out via the stale sweep.
+                    if assessment.doneConfidence >= 0.75 {
                         todo.status = TodoStatus.done.rawValue
                         todo.completedAt = Date()
                         todo.completionReason = reason
+                        todo.autoCompleted = true
                         ctx.insert(TodoComment(todo: todo, body: reason, isAutoTriage: true))
                         report.autoClosed += 1; Activity.log(.autoDone, todo.title, ctx: ctx)
-                    } else if assessment.doneConfidence >= 0.45, todo.reviewKindEnum != .done {
-                        todo.reviewKind = ReviewKind.done.rawValue; Activity.log(.review, todo.title, detail: "might be done", ctx: ctx)
-                        todo.reviewConfidence = assessment.doneConfidence
-                        todo.reviewReason = reason
                     }
                 }
                 todo.updatedAt = Date()
@@ -1882,6 +1824,27 @@ final class SyncWorker {
                 todo.dueDate = assessment.due
                 todo.updatedAt = Date()
                 report.refreshed += 1
+            case .waiting:
+                if wasDone {
+                    todo.completedAt = nil
+                    todo.completionReason = nil
+                    ctx.insert(TodoComment(todo: todo, body: assessment.note ?? "Re-opened — waiting on someone else", isAutoTriage: true))
+                }
+                // First-class status: parked but visible (Snoozed → "Waiting on
+                // others"), woken by new thread activity rather than a watch key.
+                if oldStatus != .waiting {
+                    Activity.log(.parked, todo.title, detail: "waiting on someone else", ctx: ctx)
+                }
+                todo.status = TodoStatus.waiting.rawValue
+                todo.workingQuote = nil
+                todo.workingChannel = nil
+                if !todo.priorityOverridden {
+                    todo.priority = assessment.priority.rawValue
+                    todo.priorityReason = assessment.priorityReason
+                }
+                todo.dueDate = assessment.due
+                todo.updatedAt = Date()
+                report.refreshed += 1
             }
 
             // Backfill the customer for todos created before this existed.
@@ -1893,7 +1856,8 @@ final class SyncWorker {
             // Keep the title/summary current as the thread evolves — re-write
             // them when there's genuinely new content and the item is still
             // live. (No point re-summarising something we just closed.)
-            if (hasNewMessages || force), todo.statusEnum == .open || todo.statusEnum == .inProgress {
+            if (hasNewMessages || force),
+               todo.statusEnum == .open || todo.statusEnum == .inProgress || todo.statusEnum == .waiting {
                 if let s = try? await summariseThread(
                     replies: resolved,
                     channelName: channelName,
@@ -1907,9 +1871,8 @@ final class SyncWorker {
 
             // Note: we no longer log a comment for every reassessment. The
             // summary above now tracks the current state, so per-activity notes
-            // were just noise. Status transitions (done / reopen) still leave a
-            // note via the cases above — those are the meaningful events.
-            _ = oldStatus
+            // were just noise. Status transitions (done / reopen / parked) still
+            // leave a note or activity via the cases above — the meaningful events.
 
             if hasNewMessages {
                 // Mark seen on whichever thread we actually assessed.
@@ -2101,8 +2064,24 @@ final class SyncWorker {
         return first ?? displayName
     }
 
-    private func fetchThread(channelID: String, parentTs: String) async throws -> [SlackClient.Message] {
-        let cacheKey = "\(channelID):\(parentTs)"
+    /// For a DM todo, the anchor of the NEXT DM todo in the same conversation
+    /// (the smallest message ts strictly after `afterTs`). Used to cap a DM
+    /// todo's thread window so it can't absorb a later, separate ask. Nil for
+    /// non-DM channels or when nothing later exists.
+    private func dmUpperBound(channelID: String, afterTs: String, ctx: ModelContext) -> String? {
+        guard channelID.hasPrefix("D") else { return nil }
+        let all = (try? ctx.fetch(FetchDescriptor<Todo>())) ?? []
+        var bound: String?
+        for t in all where t.channelID == channelID {
+            let ts = t.threadKey.split(separator: ":", maxSplits: 1).map(String.init).last ?? ""
+            guard compareTs(ts, afterTs) > 0 else { continue }
+            if bound == nil || compareTs(ts, bound!) < 0 { bound = ts }
+        }
+        return bound
+    }
+
+    private func fetchThread(channelID: String, parentTs: String, upTo latestTs: String? = nil) async throws -> [SlackClient.Message] {
+        let cacheKey = "\(channelID):\(parentTs):\(latestTs ?? "")"
         if let cached = threadCache[cacheKey] { return cached }
 
         // DMs are flat conversations — replies come as new messages, not thread
@@ -2113,7 +2092,11 @@ final class SyncWorker {
             let oldest = String(format: "%.6f", (Double(parentTs) ?? 0) - 1)
             let history = try await slack.conversationHistory(channelID: channelID, after: oldest)
             // history is newest-first; present oldest-first like a thread.
-            let ordered = history.sorted { compareTs($0.ts, $1.ts) < 0 }
+            var ordered = history.sorted { compareTs($0.ts, $1.ts) < 0 }
+            // Bound the window so an earlier DM todo doesn't swallow a later,
+            // separate ask in the same DM — each DM todo owns messages up to the
+            // next DM todo's anchor.
+            if let latestTs { ordered = ordered.filter { compareTs($0.ts, latestTs) < 0 } }
             threadCache[cacheKey] = ordered
             return ordered
         }
@@ -2206,7 +2189,7 @@ final class SyncWorker {
     // MARK: - LLM: thread assessment (Haiku)
 
     private struct ThreadAssessment {
-        enum Status { case skip, open, inProgress, done }
+        enum Status { case skip, open, inProgress, waiting, done }
         let status: Status
         let classification: TodoClassification
         let priority: TodoPriority
@@ -2225,8 +2208,13 @@ final class SyncWorker {
     teammates have already made). The user's name and aliases are given in the
     IDENTITY section below; their own messages are marked "[ME]".
 
+    ALWAYS return the JSON object, even when you cannot assess the thread. If the
+    thread is empty, fragmentary, or you lack the context to judge it, return
+    {"status": "skip"} with low confidences. NEVER reply with prose, a question,
+    or an apology — only the JSON.
+
     Return ONLY a JSON object:
-      "status": "skip" | "open" | "in_progress" | "done"
+      "status": "skip" | "open" | "in_progress" | "waiting" | "done"
       "classification": "todo" | "update"  (only meaningful when status != "skip")
       "priority": "high" | "normal" | "low"  (only meaningful when open/in_progress)
       "priority_reason": one sentence (≤ 15 words) in SECOND PERSON — address
@@ -2252,10 +2240,14 @@ final class SyncWorker {
     currently-outstanding action that THE USER PERSONALLY must take — e.g. a
     question directed at the user they haven't answered, or a task the user
     committed to ([ME] said they'd do X) that isn't finished yet.
-      * No such personal action outstanding → "done" (or "skip" if it was never
-        really theirs). This holds EVEN IF the thread is active and in the
-        user's domain (their customer, their project). Other people working a
-        thread the user cares about is not a task for the user.
+      * No personal action outstanding RIGHT NOW, but the user is waiting on
+        someone else to reply or deliver something the user will then act on
+        (including a step the user handed to a teammate) → "waiting".
+      * No such personal action outstanding and nothing is expected back to the
+        user → "done" (or "skip" if it was never really theirs). This holds EVEN
+        IF the thread is active and in the user's domain (their customer, their
+        project). Other people working a thread the user cares about is not a
+        task for the user.
       * "Monitoring", "staying across it", "keeping an eye on it", or being
         looped in for awareness are NOT actionable — they do not justify
         "open"/"in_progress". If that's all that's left for the user, it's "done".
@@ -2302,6 +2294,41 @@ final class SyncWorker {
       * Someone is waiting on the user to respond / act
       * A follow-up question was posted AFTER the user's earlier reply and
         the user hasn't responded to it yet
+
+    "waiting" — the next move is someone ELSE'S, and the user is waiting on it
+    before they can act (it's expected to come back to them):
+      * The user DELEGATED the next step to a teammate — [ME] asked or told a
+        colleague to do X ("can you grab X", "you get the list from <client>,
+        then we'll do Y"). The action is now THEIRS; the user is waiting on them
+        to deliver before the user's own part can continue.
+      * The user is BLOCKED on someone's reply, input, decision, deliverable, or
+        approval to CONTINUE THEIR OWN WORK — once it lands, the user has a
+        concrete thing they will then do. Parking it lets them get on with other
+        work meanwhile.
+      Asking a question is "waiting" ONLY if the user's own work depends on the
+      answer. A bare clarifying or FYI question — where the reply would just
+      inform the user, with no task of theirs hanging on it — is NOT a todo: use
+      "skip". Especially in a thread the user isn't otherwise part of, a one-off
+      question they dropped in is "skip" unless a concrete action of theirs
+      hinges on the reply.
+      Use the people context to tell colleagues from clients — delegating to a
+      teammate, or waiting on a client/partner, both count. This is DIFFERENT
+      from "done": "done" means nothing comes back to the user; "waiting" means
+      they expect a reply or result they'll then act on. When the only thing
+      left is someone else's move that loops back to the user, prefer "waiting"
+      over both "open" (it isn't the user's move yet) and "done" (it isn't over).
+      BALL-BACK RULE (decides waiting vs open): the LATEST message decides who
+      owes the next move, and that OVERRIDES how the thread opened. If the most
+      recent message asks the user a question, requests a decision, or hands
+      something back for the user to answer or approve, the ball is now the
+      USER'S → "open" (or "in_progress" if a [ME] reply is already underway) —
+      EVEN IF the user opened the thread asking others for help. Stay "waiting"
+      only when the latest message genuinely leaves the next move with someone
+      else. Worked example: the user asks a teammate to help unblock something
+      (opens like waiting); the teammate replies with a question back at the user
+      ("what's the generic shape here — does this come up a lot?"). That question
+      is aimed at the user, so the ball has returned to them: "open", NOT
+      "waiting".
 
     --- WHO IS THE USER ---
     Each thread line is prefixed with its author: "[ME]" for the user, otherwise
@@ -2453,9 +2480,37 @@ final class SyncWorker {
         memoryContext = blocks.joined(separator: "\n")
     }
 
+    /// Response schema for the assessor. On models that support structured
+    /// outputs this guarantees valid, conforming JSON — no fences, no prose, no
+    /// parse failures. Optional fields are nullable so the model can omit them.
+    private static let assessmentSchema: [String: Any] = [
+        "type": "object",
+        "additionalProperties": false,
+        "properties": [
+            "status": ["type": "string", "enum": ["skip", "open", "in_progress", "waiting", "done"]],
+            "classification": ["type": "string", "enum": ["todo", "update"]],
+            "priority": ["type": "string", "enum": ["high", "normal", "low"]],
+            "priority_reason": ["type": ["string", "null"]],
+            "due": ["type": ["string", "null"]],
+            "for_you_confidence": ["type": "number"],
+            "done_confidence": ["type": ["number", "null"]],
+            "for_you_reason": ["type": ["string", "null"]],
+            "note": ["type": ["string", "null"]],
+        ],
+        "required": ["status", "classification", "priority", "priority_reason",
+                     "due", "for_you_confidence", "done_confidence", "for_you_reason", "note"],
+    ]
+
     private func assessThread(replies: [SlackClient.Message],
                               channelName: String,
                               existingTitle: String?) async throws -> ThreadAssessment {
+        // Nothing to assess — a textless thread (e.g. a file-only post the
+        // participant search matched). Skip without spending an LLM call.
+        guard replies.contains(where: { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }) else {
+            return ThreadAssessment(status: .skip, classification: .todo, priority: .normal,
+                                    priorityReason: nil, due: nil, note: nil,
+                                    forYouConfidence: 0, doneConfidence: 0, forYouReason: nil)
+        }
         let parent = replies.first
         let reactionList = (parent?.reactions ?? [])
             .map { r in
@@ -2494,13 +2549,15 @@ final class SyncWorker {
             system: systemPrompt(Self.assessSystemBase),
             userMessage: payload,
             maxTokens: 250,
-            temperature: 0.1
+            temperature: 0.1,
+            schema: Self.assessmentSchema
         )
         let status: ThreadAssessment.Status = {
             switch (json["status"] as? String) ?? "open" {
             case "skip": return .skip
             case "done": return .done
             case "in_progress": return .inProgress
+            case "waiting": return .waiting
             default: return .open
             }
         }()
@@ -2583,6 +2640,16 @@ final class SyncWorker {
     The user's own messages in the thread start with "[ME]".
     """
 
+    private static let summariseSchema: [String: Any] = [
+        "type": "object",
+        "additionalProperties": false,
+        "properties": [
+            "title": ["type": "string"],
+            "summary": ["type": "string"],
+        ],
+        "required": ["title", "summary"],
+    ]
+
     private func summariseThread(replies: [SlackClient.Message],
                                  channelName: String,
                                  classification: TodoClassification,
@@ -2606,7 +2673,8 @@ final class SyncWorker {
             system: systemPrompt(Self.summariseSystemBase),
             userMessage: payload,
             maxTokens: 250,
-            temperature: 0.1
+            temperature: 0.1,
+            schema: Self.summariseSchema
         )
         return SummariseResult(
             title: (json["title"] as? String) ?? "Untitled",
@@ -2816,37 +2884,56 @@ final class SyncWorker {
         return (try? ctx.fetch(FetchDescriptor<TodoSource>(predicate: pred)).first) != nil
     }
 
-    /// Whether an open/in-progress todo already tracks this channel (used to
-    /// keep a DM to a single active todo rather than one per message).
-    private func openTodoExists(channelID: String, ctx: ModelContext) -> Bool {
-        let pred = #Predicate<Todo> { $0.channelID == channelID && $0.status != "done" && $0.status != "archived" }
-        return (try? ctx.fetch(FetchDescriptor<Todo>(predicate: pred)).first) != nil
-    }
 
     /// If this thread was previously merged into a work item, route the new
-    /// activity to that work item instead of spawning a duplicate todo:
-    /// refresh its activity clock and reopen it if it had been closed.
-    /// Returns true if the thread belonged to a merged source (handled).
-    private func routeToMergedWorkItem(threadKey: String, ctx: ModelContext, report: inout Report) -> Bool {
+    /// activity to that work item instead of spawning a duplicate todo: refresh
+    /// its activity clock, and — if it had been closed — reopen it ONLY when a
+    /// re-read says it's genuinely actionable again (a recurrence), not on stray
+    /// chatter. Returns true if the thread belonged to a merged source.
+    private func routeToMergedWorkItem(threadKey: String, ctx: ModelContext, report: inout Report) async -> Bool {
         let pred = #Predicate<TodoSource> { $0.threadKey == threadKey }
         guard let source = try? ctx.fetch(FetchDescriptor<TodoSource>(predicate: pred)).first,
               let parent = source.todo else { return false }
-        let now = Date()
-        source.lastActivity = now
-        parent.lastActivityAt = now
-        parent.updatedAt = now
-        if parent.statusEnum == .done || parent.statusEnum == .archived {
-            parent.status = TodoStatus.open.rawValue
-            parent.completedAt = nil
-            parent.completionReason = nil
-            ctx.insert(TodoComment(
-                todo: parent,
-                body: "Reopened — new activity in merged thread (\(source.sourceLabel))",
-                isAutoTriage: true
-            ))
-            report.refreshed += 1
+        source.lastActivity = Date()
+        let parts = threadKey.split(separator: ":", maxSplits: 1).map(String.init)
+        if (parent.statusEnum == .done || parent.statusEnum == .archived),
+           parts.count == 2, !threadKey.hasPrefix("granola:") {
+            await reopenIfRecurring(parent, channelID: parts[0], parentTs: parts[1],
+                                    channelName: source.channelName, ctx: ctx, report: &report)
+        } else {
+            parent.lastActivityAt = Date()
+            parent.updatedAt = Date()
         }
         return true
+    }
+
+    /// Re-read a resolved todo's thread and reopen it only if the latest state
+    /// is genuinely actionable again. Stray chatter on a closed item leaves it
+    /// closed; a real recurrence brings it back. Always refreshes the activity
+    /// clock since the thread did move.
+    private func reopenIfRecurring(_ todo: Todo, channelID: String, parentTs: String,
+                                   channelName: String, ctx: ModelContext, report: inout Report) async {
+        todo.lastActivityAt = Date()
+        todo.updatedAt = Date()
+        guard let replies = try? await fetchThread(channelID: channelID, parentTs: parentTs) else { return }
+        let resolved = await resolveAllUserMentions(in: replies)
+        guard let a = try? await assessThread(replies: resolved, channelName: channelName,
+                                              existingTitle: todo.title) else { return }
+        switch a.status {
+        case .open, .inProgress, .waiting:
+            todo.status = (a.status == .inProgress ? TodoStatus.inProgress
+                           : a.status == .waiting ? .waiting : .open).rawValue
+            todo.completedAt = nil
+            todo.completionReason = nil
+            todo.autoCompleted = false
+            ctx.insert(TodoComment(todo: todo,
+                                   body: a.note ?? "Reopened — recurred after being closed",
+                                   isAutoTriage: true))
+            Activity.log(.reopened, todo.title, ctx: ctx)
+            report.refreshed += 1
+        case .skip, .done:
+            break   // genuinely still resolved — leave it closed
+        }
     }
 
     private func processedMeeting(id: String, ctx: ModelContext) -> Bool {
@@ -2857,6 +2944,20 @@ final class SyncWorker {
     /// One-time-ish migration: derive processed meeting IDs from existing
     /// Granola todos so meetings created before process-once tracking aren't
     /// re-scraped. Idempotent — safe to run every sync.
+    /// One-time: classify historical completions as auto vs. manual so the
+    /// "Auto-completed" pill is right for rows closed before the flag existed.
+    /// Manual closes carry a known reason; everything else was sync-driven.
+    private func backfillAutoCompleted(ctx: ModelContext) {
+        let flag = "autoCompletedBackfilled"
+        guard readCursor(key: flag, ctx: ctx) == nil else { return }
+        let manual: Set<String> = ["Manually marked as done", "Marked done from review"]
+        let all = (try? ctx.fetch(FetchDescriptor<Todo>())) ?? []
+        for t in all where t.statusEnum == .done || t.statusEnum == .archived {
+            t.autoCompleted = !manual.contains(t.completionReason ?? "")
+        }
+        writeCursor(key: flag, value: "1", ctx: ctx)
+    }
+
     private func backfillProcessedGranolaMeetings(ctx: ModelContext) {
         guard let todos = try? ctx.fetch(FetchDescriptor<Todo>()) else { return }
         let prefix = "granola:"
