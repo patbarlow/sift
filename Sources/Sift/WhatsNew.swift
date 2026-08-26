@@ -56,55 +56,44 @@ enum WhatsNew {
     static var latestID: String? { entries.first?.id }
 }
 
-/// The feed itself: a scrollable list of entries, newest to oldest, each
-/// with a hero, heading, date, and body. Nothing to click into — read and
-/// scroll.
+/// The feed itself: its own page (selected via `state.mainTab == .whatsNew`,
+/// same as Completed/Archived/Activity) — a scrollable list of entries,
+/// newest to oldest, each with a date, heading, hero image, and body,
+/// flowing directly on the background with no per-entry card chrome.
+/// Nothing to click into — read and scroll.
 struct WhatsNewView: View {
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 36) {
                 ForEach(WhatsNew.entries) { entry in
-                    WhatsNewEntryCard(entry: entry)
+                    WhatsNewEntryView(entry: entry)
                 }
             }
-            .padding(24)
+            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minWidth: 480, idealWidth: 560, minHeight: 420)
-        .background(Color.themeSettingsBackground.ignoresSafeArea())
     }
 }
 
-private struct WhatsNewEntryCard: View {
+private struct WhatsNewEntryView: View {
     let entry: WhatsNewEntry
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(entry.date, format: .dateTime.month(.wide).day().year())
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            Text(entry.heading)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.primary)
             hero
-            VStack(alignment: .leading, spacing: 6) {
-                Text(entry.date, format: .dateTime.month(.wide).day().year())
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Text(entry.heading)
-                    .font(.system(.title3, design: .serif).weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text(entry.body)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(16)
+            Text(entry.body)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.themeCard)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private var hero: some View {
@@ -126,7 +115,8 @@ private struct WhatsNewEntryCard: View {
                     .foregroundStyle(.white.opacity(0.9))
             }
         }
-        .frame(height: 120)
+        .frame(height: 140)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 

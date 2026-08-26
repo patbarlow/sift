@@ -728,9 +728,9 @@ private struct GitHubPRMetaRow: View {
         HStack(spacing: 10) {
             HStack(spacing: 4) {
                 LucideIcon(sf: "git.branch", size: 11)
-                Text(detail.headRef).font(.system(size: 11, design: .monospaced))
+                Text(detail.headRef).font(.iosevka(size: 11))
                 Image(systemName: "arrow.right").font(.system(size: 9))
-                Text(detail.baseRef).font(.system(size: 11, design: .monospaced))
+                Text(detail.baseRef).font(.iosevka(size: 11))
             }
             .foregroundStyle(.secondary)
             .lineLimit(1)
@@ -1073,7 +1073,7 @@ private struct SlackBlocksView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 case .code(let code):
                     Text(code)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.iosevka(size: 12))
                         .foregroundStyle(Color.primary.opacity(0.85))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)

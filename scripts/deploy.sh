@@ -18,6 +18,7 @@ sleep 1
 mkdir -p Sift.app/Contents/Frameworks Sift.app/Contents/Resources
 cp .build/debug/Sift Sift.app/Contents/MacOS/Sift
 cp Sources/Sift/Resources/*.svg Sift.app/Contents/Resources/
+cp Sources/Sift/Resources/*.ttf Sift.app/Contents/Resources/
 # Refresh the embedded Sparkle.framework and point the fresh binary at it.
 if [ -d .build/debug/Sparkle.framework ]; then
   rm -rf Sift.app/Contents/Frameworks/Sparkle.framework

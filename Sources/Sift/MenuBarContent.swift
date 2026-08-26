@@ -86,6 +86,7 @@ enum MainTab: String, CaseIterable, Identifiable {
     case archived = "Archived"
     case snoozed = "Snoozed"
     case activity = "Activity"
+    case whatsNew = "What's New"
     var id: String { rawValue }
 }
 
@@ -97,7 +98,6 @@ struct MenuBarContent: View {
     let onClose: () -> Void
     let onSnap: (WindowSnapAction) -> Void
     let onOpenSettings: () -> Void
-    let onOpenWhatsNew: () -> Void
 
     var body: some View {
         // ZStack + ignoresSafeArea so the *content* (not just the background)
@@ -131,6 +131,8 @@ struct MenuBarContent: View {
             ReviewScrollView()
         case .activity:
             ActivityScrollView()
+        case .whatsNew:
+            WhatsNewView()
         }
     }
 
@@ -140,8 +142,7 @@ struct MenuBarContent: View {
             HeaderBar(
                 onClose: onClose,
                 onSnap: onSnap,
-                onOpenSettings: onOpenSettings,
-                onOpenWhatsNew: onOpenWhatsNew
+                onOpenSettings: onOpenSettings
             )
             // Left inset clears the macOS traffic lights with breathing room
             // before the first tab. The header sizes to its content (no fixed
@@ -705,7 +706,6 @@ struct HeaderBar: View {
     let onClose: () -> Void
     let onSnap: (WindowSnapAction) -> Void
     let onOpenSettings: () -> Void
-    let onOpenWhatsNew: () -> Void
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -717,7 +717,6 @@ struct HeaderBar: View {
             if state.isSyncing {
                 SiftSpinner(dot: 2.2, spacing: 2)
             }
-            WhatsNewButton(action: onOpenWhatsNew)
             NavMenu(onSnap: onSnap, onOpenSettings: onOpenSettings)
         }
     }
@@ -731,7 +730,7 @@ struct HeaderTabs: View {
 
     private static let primary: [MainTab] = [.todos, .snoozed, .stale]
     // These live in the menu, but surface as a tab while you're on them.
-    private static let browse: [MainTab] = [.completed, .archived, .activity]
+    private static let browse: [MainTab] = [.completed, .archived, .activity, .whatsNew]
 
     private var tabs: [MainTab] {
         var t: [MainTab] = []
@@ -769,6 +768,7 @@ struct HeaderTabs: View {
         case .archived: return all.filter { $0.statusEnum == .archived }.count
         case .snoozed: return all.filter { $0.isSnoozed && !$0.pendingReview }.count
         case .activity: return 0
+        case .whatsNew: return 0
         }
     }
 }
@@ -781,6 +781,11 @@ struct NavMenu: View {
     let onSnap: (WindowSnapAction) -> Void
     let onOpenSettings: () -> Void
     @State private var open = false
+
+    private var hasUnseenWhatsNew: Bool {
+        guard let latest = WhatsNew.latestID else { return false }
+        return settings.lastSeenWhatsNewID != latest
+    }
 
     var body: some View {
         SiftMenu(isOpen: $open, iconOnly: true, minWidth: 220, alignTrailing: true) {
@@ -798,6 +803,12 @@ struct NavMenu: View {
             SiftMenuItem(title: "Activity", systemImage: "clock.arrow.circlepath",
                          checked: state.mainTab == .activity, shortcut: "O V") {
                 state.mainTab = .activity; dismiss()
+            }
+            SiftMenuItem(title: "What's New", systemImage: "rocket",
+                         checked: state.mainTab == .whatsNew, showDot: hasUnseenWhatsNew) {
+                state.mainTab = .whatsNew
+                if let latest = WhatsNew.latestID { settings.lastSeenWhatsNewID = latest }
+                dismiss()
             }
 
             SiftMenuHeader(title: "View")
@@ -820,6 +831,15 @@ struct NavMenu: View {
             SiftMenuDivider()
             SiftMenuItem(title: "Settings…", systemImage: "gearshape", shortcut: "O ,") { onOpenSettings(); dismiss() }
         }
+        .overlay(alignment: .topTrailing) {
+            if hasUnseenWhatsNew {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+                    .offset(x: -1, y: 1)
+                    .allowsHitTesting(false)
+            }
+        }
         .zIndex(open ? 100 : 0)
     }
 }
@@ -840,42 +860,6 @@ struct HeaderIconButton: View {
         }
         .buttonStyle(.plain)
         .help(help)
-        .onHover { h in
-            hovering = h
-            if h { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-        }
-    }
-}
-
-/// Rocket icon in the header — opens the What's New feed. Shows a red dot
-/// when there's an entry the user hasn't seen yet.
-struct WhatsNewButton: View {
-    @EnvironmentObject var settings: AppSettings
-    let action: () -> Void
-    @State private var hovering = false
-
-    private var hasUnseen: Bool {
-        guard let latest = WhatsNew.latestID else { return false }
-        return settings.lastSeenWhatsNewID != latest
-    }
-
-    var body: some View {
-        Button(action: action) {
-            LucideIcon(sf: "rocket", size: 13)
-                .foregroundStyle(hovering ? Color.primary : Color.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 3)
-                .overlay(alignment: .topTrailing) {
-                    if hasUnseen {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 6, height: 6)
-                            .offset(x: -2, y: 2)
-                    }
-                }
-        }
-        .buttonStyle(.plain)
-        .help("What's new")
         .onHover { h in
             hovering = h
             if h { NSCursor.pointingHand.push() } else { NSCursor.pop() }
@@ -1286,13 +1270,10 @@ struct GitHubAwaitingReviewBadge: View {
 /// `Lucide` loads its set: `isTemplate = true` discards the SVG's own fill
 /// and lets SwiftUI tint it via `.foregroundStyle`, same as an SF Symbol.
 enum Octicon {
-    case issueOpened, pullRequest, pullRequestDraft, merge
+    case merge
 
     private var file: String {
         switch self {
-        case .issueOpened: return "octicon-issue-opened"
-        case .pullRequest: return "octicon-pull-request"
-        case .pullRequestDraft: return "octicon-pull-request-draft"
         case .merge: return "octicon-merge"
         }
     }
@@ -1323,7 +1304,7 @@ struct OcticonView: View {
         } else {
             // Bundling issue, not a runtime condition — fall back rather than
             // vanish, same contract as Lucide's SF Symbol fallback.
-            Image(systemName: icon == .issueOpened ? "circle" : "arrow.triangle.branch")
+            Image(systemName: "arrow.triangle.merge")
                 .font(.system(size: size * 0.85))
         }
     }
@@ -1344,7 +1325,7 @@ struct GitHubKindIcon: View {
     }
 
     var body: some View {
-        OcticonView(icon: isPullRequest ? (isDraft ? .pullRequestDraft : .pullRequest) : .issueOpened)
+        LucideIcon(sf: isPullRequest ? (isDraft ? "git.pull.request.draft" : "git.pull.request") : "circle.dot", size: 13)
             .foregroundStyle(color)
             .help(isPullRequest ? (isDraft ? "Draft pull request" : "Pull request") : "Issue")
     }

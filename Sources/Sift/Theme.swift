@@ -118,6 +118,15 @@ extension Color {
     static var themeWindowSolid: Color { ThemeBox.current.windowSolid }
 }
 
+extension Font {
+    /// Bundled Iosevka (github.com/be5invis/Iosevka) for code snippets and
+    /// blocks — branch names, diagnostic dumps, markdown code fences. The two
+    /// weights are registered at launch in `AppDelegate.registerBundledFonts`.
+    static func iosevka(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        .custom(weight == .bold ? "Iosevka-Bold" : "Iosevka", size: size)
+    }
+}
+
 extension NSColor {
     /// 6-digit hex, e.g. "0D1117".
     convenience init(hex: String, alpha: CGFloat = 1) {

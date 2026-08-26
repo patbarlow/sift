@@ -64,6 +64,9 @@ enum Lucide {
         // wanted in their Lucide form, no SF Symbol fallback intended.
         "git.branch": "git-branch",
         "git.merge.conflict": "git-merge-conflict",
+        "git.pull.request": "git-pull-request",
+        "git.pull.request.draft": "git-pull-request-draft",
+        "circle.dot": "circle-dot",
         "rocket": "rocket",
     ]
 

@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import AppKit
+import CoreText
 import Combine
 import Sparkle
 
@@ -35,7 +36,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var onboardingWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var diagnosticWindow: NSWindow?
-    private var whatsNewWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
 
     // Auto-updates via Sparkle. Starts the updater (background checks honour
@@ -72,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        Self.registerBundledFonts()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -87,8 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             state: state,
             settings: settings,
             onClose: { [weak self] in self?.hideWindow() },
-            onOpenSettings: { [weak self] in self?.openSettings() },
-            onOpenWhatsNew: { [weak self] in self?.openWhatsNew() }
+            onOpenSettings: { [weak self] in self?.openSettings() }
         )
 
         // Refresh status badge whenever state changes.
@@ -342,35 +342,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openRealWindow(diagnosticWindow)
     }
 
-    func openWhatsNew() {
-        if let latest = WhatsNew.latestID {
-            settings.lastSeenWhatsNewID = latest
-        }
-        if whatsNewWindow == nil {
-            let host = NSHostingView(
-                rootView: WhatsNewView()
-                    .environmentObject(state)
-                    .environmentObject(settings)
-            )
-            host.autoresizingMask = [.width, .height]
-            let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
-                styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                backing: .buffered,
-                defer: false
-            )
-            win.title = "What's New in Sift"
-            win.titlebarAppearsTransparent = true
-            win.isReleasedWhenClosed = false
-            win.level = .floating
-            win.contentView = host
-            NotificationCenter.default.addObserver(self, selector: #selector(realWindowClosed),
-                                                   name: NSWindow.willCloseNotification, object: win)
-            whatsNewWindow = win
-        }
-        openRealWindow(whatsNewWindow)
-    }
-
     @objc func openSettings() {
         if settingsWindow == nil {
             let host = NSHostingView(
@@ -416,7 +387,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let anyOpen = (self.onboardingWindow?.isVisible == true)
                        || (self.settingsWindow?.isVisible == true)
                        || (self.diagnosticWindow?.isVisible == true)
-                       || (self.whatsNewWindow?.isVisible == true)
             if !anyOpen { NSApp.setActivationPolicy(.accessory) }
         }
     }
@@ -435,6 +405,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             accessibilityDescription: "Sift"
         )
     }
+
+    /// Register the bundled Iosevka weights (code/monospace font) with
+    /// CoreText. Same `Bundle.main` loading pattern as the SVG icons — never
+    /// `Bundle.module`, which bakes in a machine-specific path.
+    private static func registerBundledFonts() {
+        for name in ["Iosevka-Regular", "Iosevka-Bold"] {
+            guard let url = Bundle.main.url(forResource: name, withExtension: "ttf") else { continue }
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
+    }
 }
 
 /// Floating window with a transparent titlebar — gives standard macOS traffic
@@ -452,8 +432,7 @@ final class TodoFloatingWindow: NSWindow, NSWindowDelegate {
          state: AppState,
          settings: AppSettings,
          onClose: @escaping () -> Void,
-         onOpenSettings: @escaping () -> Void,
-         onOpenWhatsNew: @escaping () -> Void) {
+         onOpenSettings: @escaping () -> Void) {
         self.state = state
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 720),
@@ -476,8 +455,7 @@ final class TodoFloatingWindow: NSWindow, NSWindowDelegate {
             rootView: MenuBarContent(
                 onClose: onClose,
                 onSnap: { [weak self] action in self?.snap(action) },
-                onOpenSettings: onOpenSettings,
-                onOpenWhatsNew: onOpenWhatsNew
+                onOpenSettings: onOpenSettings
             )
                 .environmentObject(state)
                 .environmentObject(state.settings)

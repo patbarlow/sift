@@ -407,7 +407,7 @@ struct GitHubMarkdownView: View {
 
                 case .code(let code):
                     Text(code)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.iosevka(size: 11.5))
                         .foregroundStyle(Color.primary.opacity(0.85))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
