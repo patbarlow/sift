@@ -54,7 +54,7 @@ enum WhatsNew {
         ),
         WhatsNewEntry(
             id: "2026-06-granola",
-            date: "2026-06-20",
+            date: "2026-06-15",
             heading: "Granola meeting notes",
             body: "Action items from your Granola notes come in as todos too, so a commitment made in a meeting doesn't just live in a transcript no one reopens.",
             heroIcons: [.granola],
