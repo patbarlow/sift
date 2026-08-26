@@ -136,7 +136,7 @@ extension AttributedString {
         let codeRanges = runs.filter { $0.inlinePresentationIntent == .code }.map(\.range)
         for range in codeRanges {
             self[range].font = .iosevka(size: size)
-            self[range].backgroundColor = Color.primary.opacity(0.14)
+            self[range].backgroundColor = Color.primary.opacity(0.09)
         }
     }
 }
