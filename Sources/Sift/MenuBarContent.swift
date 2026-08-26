@@ -132,7 +132,7 @@ struct MenuBarContent: View {
         case .activity:
             ActivityScrollView()
         case .whatsNew:
-            WhatsNewView()
+            WhatsNewView(onOpenSettings: onOpenSettings)
         }
     }
 
@@ -1479,13 +1479,25 @@ struct MergedSourceRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            if source.sourceKind == .github && source.githubIsPullRequest {
+                GitHubKindIcon(
+                    isPullRequest: true,
+                    isDraft: source.githubIsDraft,
+                    mergeableState: source.githubMergeableState
+                )
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(source.title.redacting(redacted))
                     .font(.system(size: 12))
                     .foregroundStyle(Color.primary.opacity(0.85))
-                Text(source.sourceLabel.redacting(redacted))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 8) {
+                    Text(source.sourceLabel.redacting(redacted))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                    if source.githubIsPullRequest, let a = source.githubAdditions, let d = source.githubDeletions {
+                        GitHubDiffStat(additions: a, deletions: d)
+                    }
+                }
             }
             Spacer(minLength: 6)
             HStack(spacing: 2) {

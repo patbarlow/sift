@@ -9,10 +9,13 @@ struct WhatsNewEntry: Identifiable {
     let date: Date
     let heading: String
     let body: String
-    /// Bundled brand mark shown on the hero, if this entry is about a
-    /// specific integration. Falls back to a generic sparkle when nil.
-    let heroIcon: IntegrationLogo?
+    /// Bundled brand mark(s) shown on the hero. Falls back to a generic
+    /// sparkle when empty; renders side by side when there's more than one.
+    let heroIcons: [IntegrationLogo]
     let heroAccent: Color
+    /// Shows a "Connect now →" link under the body that opens Settings to
+    /// Integrations — only for entries introducing something to connect.
+    let showsConnectAction: Bool
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -21,13 +24,15 @@ struct WhatsNewEntry: Identifiable {
     }()
 
     init(id: String, date: String, heading: String, body: String,
-         heroIcon: IntegrationLogo? = nil, heroAccent: Color) {
+         heroIcons: [IntegrationLogo] = [], heroAccent: Color,
+         showsConnectAction: Bool = false) {
         self.id = id
         self.date = Self.dateFormatter.date(from: date) ?? Date()
         self.heading = heading
         self.body = body
-        self.heroIcon = heroIcon
+        self.heroIcons = heroIcons
         self.heroAccent = heroAccent
+        self.showsConnectAction = showsConnectAction
     }
 }
 
@@ -35,20 +40,29 @@ enum WhatsNew {
     /// Newest first — the feed renders this order directly.
     static let entries: [WhatsNewEntry] = [
         WhatsNewEntry(
-            id: "2026-08-linear",
-            date: "2026-08-24",
-            heading: "Linear, right in your list",
-            body: "Connect Linear and Sift pulls in issues assigned to you, plus comments that mention you and actually look like they're asking something — not every passing @mention. Each one comes with the surrounding thread for context, and closes itself out automatically when the issue is done.",
-            heroIcon: .linear,
-            heroAccent: Color(red: 0.31, green: 0.24, blue: 0.62)
+            id: "2026-08-linear-github",
+            date: "2026-08-26",
+            heading: "Linear + GitHub integrations",
+            body: "You can now pull todos from Linear issues assigned to you, and from GitHub PRs you've opened or are waiting on your review.",
+            heroIcons: [.linear, .github],
+            heroAccent: Color(red: 0.20, green: 0.19, blue: 0.24),
+            showsConnectAction: true
         ),
         WhatsNewEntry(
-            id: "2026-08-github",
-            date: "2026-08-20",
-            heading: "GitHub PRs and issues, sorted",
-            body: "PRs where you're requested for review, issues assigned to you, and the ones you've opened yourself now show up as todos — with a real summary of what they're about, not just \"you're assigned to this.\" Merge conflicts and open review requests get their own badge so you know the status without opening anything.",
-            heroIcon: .github,
-            heroAccent: Color(red: 0.14, green: 0.14, blue: 0.16)
+            id: "2026-06-slack",
+            date: "2026-06-17",
+            heading: "Slack triage",
+            body: "Sift watches your Slack for threads that actually need something from you and turns them into todos, with the original thread right there for context — not another inbox to check separately.",
+            heroIcons: [.slack],
+            heroAccent: Color(red: 0.29, green: 0.09, blue: 0.29)
+        ),
+        WhatsNewEntry(
+            id: "2026-06-granola",
+            date: "2026-06-17",
+            heading: "Granola meeting notes",
+            body: "Action items from your Granola notes come in as todos too, so a commitment made in a meeting doesn't just live in a transcript no one reopens.",
+            heroIcons: [.granola],
+            heroAccent: Color(red: 0.80, green: 0.46, blue: 0.22)
         ),
     ]
 
@@ -62,11 +76,13 @@ enum WhatsNew {
 /// flowing directly on the background with no per-entry card chrome.
 /// Nothing to click into — read and scroll.
 struct WhatsNewView: View {
+    let onOpenSettings: () -> Void
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 36) {
                 ForEach(WhatsNew.entries) { entry in
-                    WhatsNewEntryView(entry: entry)
+                    WhatsNewEntryView(entry: entry, onOpenSettings: onOpenSettings)
                 }
             }
             .padding(18)
@@ -77,6 +93,7 @@ struct WhatsNewView: View {
 
 private struct WhatsNewEntryView: View {
     let entry: WhatsNewEntry
+    let onOpenSettings: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -93,6 +110,21 @@ private struct WhatsNewEntryView: View {
                 .foregroundStyle(.secondary)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+            if entry.showsConnectAction {
+                Button(action: onOpenSettings) {
+                    HStack(spacing: 4) {
+                        Text("Connect now")
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.themeAccent)
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                }
+            }
         }
     }
 
@@ -102,17 +134,16 @@ private struct WhatsNewEntryView: View {
                 colors: [entry.heroAccent, entry.heroAccent.opacity(0.75)],
                 startPoint: .topLeading, endPoint: .bottomTrailing
             )
-            if let icon = entry.heroIcon {
-                // Always the dark-mode (light-colored) glyph variant, not the
-                // ambient colorScheme's — the hero background is always a
-                // solid accent, so it always wants the light-on-dark mark
-                // regardless of whether the app itself is in light or dark
-                // mode right now.
-                HeroBrandMark(logo: icon)
-            } else {
+            if entry.heroIcons.isEmpty {
                 Image(systemName: "sparkles")
                     .font(.system(size: 36, weight: .medium))
                     .foregroundStyle(.white.opacity(0.9))
+            } else {
+                HStack(spacing: 20) {
+                    ForEach(Array(entry.heroIcons.enumerated()), id: \.offset) { _, logo in
+                        HeroBrandMark(logo: logo)
+                    }
+                }
             }
         }
         .frame(height: 140)
@@ -126,6 +157,10 @@ private struct HeroBrandMark: View {
 
     var body: some View {
         if let nsImage = logo.image(for: .dark) {
+            // Always the dark-mode (light-colored) glyph variant, not the
+            // ambient colorScheme's — the hero background is always a solid
+            // accent, so it always wants the light-on-dark mark regardless
+            // of whether the app itself is in light or dark mode right now.
             Image(nsImage: nsImage)
                 .resizable()
                 .interpolation(.high)

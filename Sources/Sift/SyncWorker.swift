@@ -1587,7 +1587,12 @@ final class SyncWorker {
                 threadKey: ghTodo.threadKey,
                 sourceURL: ghTodo.sourceURL,
                 lastActivity: ghTodo.lastSlackActivity,
-                lastSeenTs: ghTodo.lastSeenTs
+                lastSeenTs: ghTodo.lastSeenTs,
+                githubIsPullRequest: ghTodo.githubIsPullRequest,
+                githubIsDraft: ghTodo.githubIsDraft,
+                githubMergeableState: ghTodo.githubMergeableState,
+                githubAdditions: ghTodo.githubAdditions,
+                githubDeletions: ghTodo.githubDeletions
             )
             source.todo = todo
             ctx.insert(source)

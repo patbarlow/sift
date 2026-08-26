@@ -859,7 +859,13 @@ extension TodoDetailSheet {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            if let githubURL = linearLoader.linkedGitHubURL {
+            // Once the GitHub PR/issue has actually merged in as a source
+            // (see `mergeLinearGitHubLinks`), the "Merged sources" section
+            // below already shows it — this fallback line is only for the
+            // window before that's happened (or when it can't happen, e.g.
+            // the PR isn't one of the user's own GitHub search matches).
+            if let githubURL = linearLoader.linkedGitHubURL,
+               !todo.extraSources.contains(where: { $0.sourceKind == .github }) {
                 Divider().opacity(0.5)
                 Button { NSWorkspace.shared.open(githubURL) } label: {
                     HStack(spacing: 6) {

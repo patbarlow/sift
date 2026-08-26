@@ -220,6 +220,15 @@ final class TodoSource {
     var mergedAt: Date
     var todo: Todo?
 
+    // Carried over from a merged GitHub PR/issue so its row can show the
+    // same kind glyph and diff stat a standalone GitHub todo would, instead
+    // of collapsing to a plain title/label row once folded in.
+    var githubIsPullRequest: Bool = false
+    var githubIsDraft: Bool = false
+    var githubMergeableState: String?
+    var githubAdditions: Int?
+    var githubDeletions: Int?
+
     init(title: String,
          summary: String,
          classification: String,
@@ -230,7 +239,12 @@ final class TodoSource {
          sourceURL: URL?,
          lastActivity: Date,
          lastSeenTs: String,
-         mergedAt: Date = Date()) {
+         mergedAt: Date = Date(),
+         githubIsPullRequest: Bool = false,
+         githubIsDraft: Bool = false,
+         githubMergeableState: String? = nil,
+         githubAdditions: Int? = nil,
+         githubDeletions: Int? = nil) {
         self.title = title
         self.summary = summary
         self.classification = classification
@@ -242,6 +256,11 @@ final class TodoSource {
         self.lastActivity = lastActivity
         self.lastSeenTs = lastSeenTs
         self.mergedAt = mergedAt
+        self.githubIsPullRequest = githubIsPullRequest
+        self.githubIsDraft = githubIsDraft
+        self.githubMergeableState = githubMergeableState
+        self.githubAdditions = githubAdditions
+        self.githubDeletions = githubDeletions
     }
 
     var sourceKind: Todo.SourceKind {
