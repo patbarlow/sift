@@ -220,10 +220,12 @@ enum GitHubMarkdown {
     /// parser — block-level syntax isn't recognised by it, which is exactly
     /// why block splitting happens above instead.
     private static func inline(_ text: String) -> AttributedString {
-        (try? AttributedString(
+        var result = (try? AttributedString(
             markdown: text,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(text)
+        result.styleInlineCode(size: 12.5)
+        return result
     }
 
     // MARK: - Raw HTML tolerance

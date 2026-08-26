@@ -318,6 +318,7 @@ enum SlackText {
                 idx = next
             }
         }
+        out.styleInlineCode(size: 12.5)
         return out
     }
 

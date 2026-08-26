@@ -127,6 +127,20 @@ extension Font {
     }
 }
 
+extension AttributedString {
+    /// Re-style inline backtick code spans (`` `like this` ``) with Iosevka
+    /// and a background with real contrast against the card fill — SwiftUI's
+    /// default rendering for `.inlinePresentationIntent(.code)` only swaps
+    /// the font, and its own tint reads almost the same as our card grey.
+    mutating func styleInlineCode(size: CGFloat) {
+        let codeRanges = runs.filter { $0.inlinePresentationIntent == .code }.map(\.range)
+        for range in codeRanges {
+            self[range].font = .iosevka(size: size)
+            self[range].backgroundColor = Color.primary.opacity(0.14)
+        }
+    }
+}
+
 extension NSColor {
     /// 6-digit hex, e.g. "0D1117".
     convenience init(hex: String, alpha: CGFloat = 1) {

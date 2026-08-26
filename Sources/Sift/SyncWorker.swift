@@ -111,6 +111,9 @@ final class SyncWorker {
                 await scanLinear(ctx: ctx, report: &report)
                 await refreshLinearTodos(ctx: ctx, report: &report)
             }
+            if github != nil && linear != nil {
+                await mergeLinearGitHubLinks(ctx: ctx, report: &report)
+            }
             try await refreshTracked(ctx: ctx, report: &report)
             // Free timestamp-only pass: retire todos quiet for too long.
             archiveStaleTodos(ctx: ctx, report: &report)
@@ -1165,6 +1168,9 @@ final class SyncWorker {
             let threadKey = "github:\(item.key)"
             if existingTodo(threadKey: threadKey, ctx: ctx) != nil { continue }
             if isThreadIgnored(threadKey, ctx: ctx) { continue }
+            // Already folded into a Linear issue's todo — don't recreate a
+            // standalone one for it (see `mergeLinearGitHubLinks`).
+            if mergedSourceExists(threadKey: threadKey, ctx: ctx) { continue }
 
             // Fetch full detail up front — one call gets us both the body (for
             // a real summary) and, for PRs, status fields for the row badges.
@@ -1543,6 +1549,67 @@ final class SyncWorker {
                 report.errors.append("linear refresh \(todo.threadKey): \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Folds a GitHub PR/issue todo into its parent Linear issue's todo when
+    /// Linear's own cross-link (`Issue.attachments`) points at it — the
+    /// Linear issue is the higher-level item, so its GitHub counterpart
+    /// doesn't need a separate todo of its own. Only merges a GitHub todo
+    /// that already exists locally (i.e. it matched one of `scanGitHub`'s
+    /// own searches); this never creates or fetches a GitHub item on its
+    /// own. Skips Linear todos that already absorbed a GitHub source, so
+    /// it's a no-op past the first link on every later sync.
+    private func mergeLinearGitHubLinks(ctx: ModelContext, report: inout Report) async {
+        guard let linear else { return }
+        let linearTodos = ((try? ctx.fetch(FetchDescriptor<Todo>())) ?? []).filter {
+            $0.isOpen && $0.threadKey.hasPrefix("linear:")
+                && !$0.extraSources.contains { $0.threadKey.hasPrefix("github:") }
+        }
+        guard !linearTodos.isEmpty else { return }
+
+        for todo in linearTodos {
+            let issueID = String(todo.threadKey.dropFirst("linear:".count))
+            guard !issueID.isEmpty,
+                  let url = try? await linear.linkedGitHubURL(issueID: issueID),
+                  let ghThreadKey = Self.githubThreadKey(from: url),
+                  let ghTodo = existingTodo(threadKey: ghThreadKey, ctx: ctx),
+                  ghTodo !== todo, ghTodo.isOpen,
+                  !ghTodo.isSnoozed, !ghTodo.pendingReview, !ghTodo.excludeFromAutoMerge
+            else { continue }
+
+            let source = TodoSource(
+                title: ghTodo.title,
+                summary: ghTodo.summary,
+                classification: ghTodo.classification,
+                status: ghTodo.status,
+                channelID: ghTodo.channelID,
+                channelName: ghTodo.channelName,
+                threadKey: ghTodo.threadKey,
+                sourceURL: ghTodo.sourceURL,
+                lastActivity: ghTodo.lastSlackActivity,
+                lastSeenTs: ghTodo.lastSeenTs
+            )
+            source.todo = todo
+            ctx.insert(source)
+            // Move anything already folded into the GitHub todo onto the
+            // Linear todo, otherwise the cascade delete below would destroy
+            // those snapshots.
+            for s in ghTodo.extraSources { s.todo = todo }
+            for c in ghTodo.comments { c.todo = todo }
+            ctx.delete(ghTodo)
+            todo.updatedAt = Date()
+            todo.lastActivityAt = Date()
+            report.mergedSources += 1
+            Activity.log(.merged, todo.title, detail: "linked GitHub PR/issue merged in", ctx: ctx)
+        }
+    }
+
+    /// Parses a GitHub PR/issue URL into the same `"github:owner/repo#N"`
+    /// key `scanGitHub` uses, or nil if it doesn't look like one.
+    private static func githubThreadKey(from url: URL) -> String? {
+        let comps = url.pathComponents.filter { $0 != "/" }
+        guard comps.count >= 4, comps[2] == "pull" || comps[2] == "issues" else { return nil }
+        return "github:\(comps[0])/\(comps[1])#\(comps[3])"
     }
 
     /// DM-type channels (1:1 "D…" and group "G…") have no real threading — every
