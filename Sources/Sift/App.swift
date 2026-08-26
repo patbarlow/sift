@@ -271,6 +271,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             let result = try LinearOAuthCoordinator.shared.handleCallback(url)
             Keychain.write(result.token, for: SecretKey.linear)
+            if !result.refreshToken.isEmpty {
+                Keychain.write(result.refreshToken, for: SecretKey.linearRefresh)
+            }
             settings.linearName = result.name
             settings.linearUserID = result.userID
 

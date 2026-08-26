@@ -1213,8 +1213,7 @@ struct DueBadge: View {
 struct GitHubConflictBadge: View {
     var body: some View {
         HStack(spacing: 3) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 8, weight: .semibold))
+            LucideIcon(sf: "git.merge.conflict", size: 9)
             Text("Conflicts")
                 .font(.system(size: 10, weight: .medium))
         }

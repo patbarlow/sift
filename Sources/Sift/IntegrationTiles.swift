@@ -664,6 +664,7 @@ struct LinearIntegrationView: View {
 
     private func disconnect() {
         Keychain.delete(SecretKey.linear)
+        Keychain.delete(SecretKey.linearRefresh)
         settings.linearName = ""
         settings.linearUserID = ""
         state.refreshConfigured()

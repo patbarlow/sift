@@ -17,7 +17,9 @@ actor LinearClient {
         }
     }
 
-    private let token: String
+    // Not `let` — a 401 refreshes this in place (see `query`) so every
+    // subsequent call on this instance uses the new token too.
+    private var token: String
     private let endpoint = URL(string: "https://api.linear.app/graphql")!
 
     init(token: String) {
@@ -232,7 +234,7 @@ actor LinearClient {
 
     // MARK: - GraphQL plumbing
 
-    private func query<T: Decodable>(_ graphQL: String) async throws -> T {
+    private func query<T: Decodable>(_ graphQL: String, allowRefresh: Bool = true) async throws -> T {
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -241,6 +243,9 @@ actor LinearClient {
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw LinearError.http(0, "no response") }
+        if http.statusCode == 401, allowRefresh, await refreshAccessToken() {
+            return try await query(graphQL, allowRefresh: false)
+        }
         guard (200..<300).contains(http.statusCode) else {
             throw LinearError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
@@ -267,4 +272,43 @@ actor LinearClient {
             throw LinearError.decode("\(error) — \(String(data: data, encoding: .utf8)?.prefix(200) ?? "")")
         }
     }
+
+    /// Linear's access tokens expire in ~24h (unlike Slack/GitHub's, which
+    /// don't) — this exchanges the stored refresh token for a new one via
+    /// the worker, updates this instance's in-memory token, and writes both
+    /// tokens back to Keychain so the next launch/instance picks them up
+    /// too. Returns false (leaving the original 401 to surface) if there's
+    /// no refresh token or the exchange itself fails, e.g. because the
+    /// refresh token was itself revoked.
+    private func refreshAccessToken() async -> Bool {
+        guard let refreshToken = Keychain.read(SecretKey.linearRefresh), !refreshToken.isEmpty else {
+            return false
+        }
+        var req = URLRequest(url: Config.oauthWorkerBaseURL.appendingPathComponent("/oauth/linear/refresh"))
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = "refresh_token=\(refreshToken.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? refreshToken)".data(using: .utf8)
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let newAccessToken = json["access_token"] as? String, !newAccessToken.isEmpty
+        else { return false }
+
+        token = newAccessToken
+        Keychain.write(newAccessToken, for: SecretKey.linear)
+        if let newRefreshToken = json["refresh_token"] as? String, !newRefreshToken.isEmpty {
+            Keychain.write(newRefreshToken, for: SecretKey.linearRefresh)
+        }
+        return true
+    }
+}
+
+private extension CharacterSet {
+    /// Safe charset for a application/x-www-form-urlencoded value.
+    static let urlQueryValueAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
 }

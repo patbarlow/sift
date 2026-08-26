@@ -54,4 +54,5 @@ enum SecretKey {
     static let granola = "GranolaAPIKey"
     static let github = "GitHubUserToken"
     static let linear = "LinearUserToken"
+    static let linearRefresh = "LinearRefreshToken"
 }

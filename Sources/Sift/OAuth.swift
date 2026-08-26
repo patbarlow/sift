@@ -178,6 +178,7 @@ final class LinearOAuthCoordinator: ObservableObject {
 
     struct Result {
         let token: String
+        let refreshToken: String
         let name: String
         let userID: String
     }
@@ -233,6 +234,7 @@ final class LinearOAuthCoordinator: ObservableObject {
 
         let result = Result(
             token: token,
+            refreshToken: items["refresh_token"] ?? "",
             name: items["name"] ?? "",
             userID: items["user_id"] ?? ""
         )

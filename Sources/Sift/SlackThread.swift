@@ -726,8 +726,7 @@ private struct GitHubPRMetaRow: View {
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 4) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 10))
+                LucideIcon(sf: "git.branch", size: 11)
                 Text(detail.headRef).font(.system(size: 11, design: .monospaced))
                 Image(systemName: "arrow.right").font(.system(size: 9))
                 Text(detail.baseRef).font(.system(size: 11, design: .monospaced))
