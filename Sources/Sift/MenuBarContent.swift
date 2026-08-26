@@ -85,6 +85,7 @@ enum MainTab: String, CaseIterable, Identifiable {
     case archived = "Archived"
     case snoozed = "Snoozed"
     case activity = "Activity"
+    case whatsNew = "What's New"
     var id: String { rawValue }
 }
 
@@ -127,6 +128,8 @@ struct MenuBarContent: View {
             SnoozedScrollView()
         case .activity:
             ActivityScrollView()
+        case .whatsNew:
+            WhatsNewView(onOpenSettings: onOpenSettings)
         }
     }
 
@@ -534,11 +537,19 @@ struct ArchivedRow: View {
     var body: some View {
         // Same layout as IssueRow: status icon centered in the title line,
         // detail text indented to the shared gutter underneath.
+        let isMerged = todo.completionReason == "Merged on GitHub"
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Image(systemName: todo.statusEnum == .archived ? "archivebox.fill" : "checkmark.circle.fill")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(todo.statusEnum == .archived
+                Group {
+                    if isMerged {
+                        OcticonView(icon: .merge, size: 14)
+                    } else {
+                        Image(systemName: todo.statusEnum == .archived ? "archivebox.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 14, weight: .regular))
+                    }
+                }
+                    .foregroundStyle(isMerged ? Color.purple.opacity(0.85)
+                                     : todo.statusEnum == .archived
                                      ? Color.secondary.opacity(0.7)
                                      : InProgressBadge.adaptiveGreen.opacity(0.85))
                     .frame(width: 16)
@@ -576,8 +587,8 @@ struct ArchivedRow: View {
                 state.openDetail(todo); dismiss()
             }
             if let url = todo.sourceURL {
-                SiftMenuItem(title: todo.sourceKind == .granola ? "Open Granola note" : "Open in Slack",
-                             systemImage: todo.sourceKind == .granola ? "note.text" : "bubble.left") {
+                SiftMenuItem(title: todo.openSourceActionTitle,
+                             systemImage: todo.openSourceSystemImage) {
                     NSWorkspace.shared.open(url); dismiss()
                 }
             }
@@ -644,7 +655,7 @@ struct HeaderTabs: View {
 
     private static let primary: [MainTab] = [.todos, .snoozed, .stale, .completed]
     // These live in the menu, but surface as a tab while you're on them.
-    private static let browse: [MainTab] = [.archived, .activity]
+    private static let browse: [MainTab] = [.archived, .activity, .whatsNew]
 
     private var tabs: [MainTab] {
         var t: [MainTab] = Self.primary
@@ -679,6 +690,7 @@ struct HeaderTabs: View {
         case .archived: return all.filter { $0.statusEnum == .archived }.count
         case .snoozed: return all.filter { $0.isSnoozed || ($0.isWaiting && !$0.isStale) }.count
         case .activity: return 0
+        case .whatsNew: return 0
         }
     }
 }
@@ -692,15 +704,16 @@ struct NavMenu: View {
     let onOpenSettings: () -> Void
     @State private var open = false
 
+    private var hasUnseenWhatsNew: Bool {
+        guard let latest = WhatsNew.latestID else { return false }
+        return settings.lastSeenWhatsNewID != latest
+    }
+
     var body: some View {
         SiftMenu(isOpen: $open, iconOnly: true, minWidth: 220, alignTrailing: true) {
             LucideIcon(sf: "line.3.horizontal", size: 16)
         } content: { dismiss in
             SiftMenuHeader(title: "Browse")
-            SiftMenuItem(title: "Completed", systemImage: "checkmark.circle",
-                         checked: state.mainTab == .completed, shortcut: "O C") {
-                state.mainTab = .completed; dismiss()
-            }
             SiftMenuItem(title: "Archived", systemImage: "archivebox",
                          checked: state.mainTab == .archived, shortcut: "O A") {
                 state.mainTab = .archived; dismiss()
@@ -708,6 +721,12 @@ struct NavMenu: View {
             SiftMenuItem(title: "Activity", systemImage: "clock.arrow.circlepath",
                          checked: state.mainTab == .activity, shortcut: "O V") {
                 state.mainTab = .activity; dismiss()
+            }
+            SiftMenuItem(title: "What's New", systemImage: "rocket",
+                         checked: state.mainTab == .whatsNew, showDot: hasUnseenWhatsNew) {
+                state.mainTab = .whatsNew
+                if let latest = WhatsNew.latestID { settings.lastSeenWhatsNewID = latest }
+                dismiss()
             }
 
             SiftMenuHeader(title: "View")
@@ -729,6 +748,15 @@ struct NavMenu: View {
 
             SiftMenuDivider()
             SiftMenuItem(title: "Settings…", systemImage: "gearshape", shortcut: "O ,") { onOpenSettings(); dismiss() }
+        }
+        .overlay(alignment: .topTrailing) {
+            if hasUnseenWhatsNew {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+                    .offset(x: -1, y: 1)
+                    .allowsHitTesting(false)
+            }
         }
         .zIndex(open ? 100 : 0)
     }
@@ -826,8 +854,8 @@ struct IssueRow: View {
                 state.openDetail(todo); dismiss()
             }
             if let url = todo.sourceURL {
-                SiftMenuItem(title: todo.sourceKind == .granola ? "Open Granola note" : "Open in Slack",
-                             systemImage: todo.sourceKind == .granola ? "note.text" : "bubble.left") {
+                SiftMenuItem(title: todo.openSourceActionTitle,
+                             systemImage: todo.openSourceSystemImage) {
                     NSWorkspace.shared.open(url); dismiss()
                 }
             }
@@ -939,6 +967,13 @@ struct IssueRow: View {
                         .font(.system(size: 13, weight: .semibold))
                         .help("High priority")
                 }
+                if todo.sourceKind == .github {
+                    GitHubKindIcon(
+                        isPullRequest: todo.githubIsPullRequest,
+                        isDraft: todo.githubIsDraft,
+                        mergeableState: todo.githubMergeableState
+                    )
+                }
                 Text(SlackText.inlineCodeStyled(todo.displayTitle.redacting(settings.redactionEnabled), font: .system(.body, design: .monospaced)))
                     .font(settings.titleFont())
                     .foregroundStyle(Color.primary)
@@ -948,6 +983,10 @@ struct IssueRow: View {
                 if let due = todo.dueDate, todo.isOpen, !todo.isSnoozed { DueBadge(date: due) }
                 if todo.isInProgress && !todo.isSnoozed { InProgressBadge() }
                 if todo.isStale { StaleBadge() }
+                if todo.sourceKind == .github && todo.githubAwaitingReview
+                    && todo.githubMergeableState != "dirty" {
+                    GitHubAwaitingReviewBadge()
+                }
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -960,8 +999,13 @@ struct IssueRow: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                SourcePill(todo: todo, font: settings.channelFont(), redacted: settings.redactionEnabled)
-                    .padding(.top, 2)
+                HStack(spacing: 8) {
+                    SourcePill(todo: todo, font: settings.channelFont(), redacted: settings.redactionEnabled)
+                    if todo.githubIsPullRequest, let a = todo.githubAdditions, let d = todo.githubDeletions {
+                        GitHubDiffStat(additions: a, deletions: d)
+                    }
+                }
+                .padding(.top, 2)
             }
             .padding(.leading, Self.gutter)
             .contentShape(Rectangle())
@@ -1022,6 +1066,10 @@ private struct SingleSourcePill: View {
         switch pill.kind {
         case .granola:
             IntegrationLogoView(logo: .granola, size: 12)
+        case .github:
+            IntegrationLogoView(logo: .github, size: 12)
+        case .linear:
+            IntegrationLogoView(logo: .linear, size: 12)
         case .slackChannel, .slackDM:
             IntegrationLogoView(logo: .slack, size: 12)
         }
@@ -1145,6 +1193,119 @@ struct DueBadge: View {
     }
 }
 
+struct GitHubAwaitingReviewBadge: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "eye")
+                .font(.system(size: 8, weight: .semibold))
+            Text("Awaiting review")
+                .font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(Color.purple)
+        .padding(.horizontal, 5)
+        .frame(height: 16)
+        .background(Capsule().solidTint(Color.purple.opacity(0.14)))
+        .help("Waiting on a reviewer — nothing to do here until they respond")
+    }
+}
+
+/// Real Octicons (github.com/primer/octicons, MIT-licensed — the same icon
+/// set GitHub's own UI uses) bundled as template SVGs, loaded the same way
+/// `Lucide` loads its set: `isTemplate = true` discards the SVG's own fill
+/// and lets SwiftUI tint it via `.foregroundStyle`, same as an SF Symbol.
+enum Octicon {
+    case merge
+
+    private var file: String {
+        switch self {
+        case .merge: return "octicon-merge"
+        }
+    }
+
+    private static var cache: [String: NSImage] = [:]
+
+    var image: NSImage? {
+        if let cached = Self.cache[file] { return cached }
+        guard let url = Bundle.main.url(forResource: file, withExtension: "svg"),
+              let img = NSImage(contentsOf: url) else { return nil }
+        img.isTemplate = true
+        Self.cache[file] = img
+        return img
+    }
+}
+
+struct OcticonView: View {
+    let icon: Octicon
+    var size: CGFloat = 13
+
+    var body: some View {
+        if let img = icon.image {
+            Image(nsImage: img)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+        } else {
+            // Bundling issue, not a runtime condition — fall back rather than
+            // vanish, same contract as Lucide's SF Symbol fallback.
+            Image(systemName: "arrow.triangle.merge")
+                .font(.system(size: size * 0.85))
+        }
+    }
+}
+
+/// At-a-glance issue-vs-PR marker before the title — GitHub's own iconography
+/// (a dot for an issue, a pull-request glyph for a PR), colored for state, so
+/// it reads instantly to anyone who's used GitHub without a text label.
+struct GitHubKindIcon: View {
+    let isPullRequest: Bool
+    let isDraft: Bool
+    let mergeableState: String?
+
+    private var isConflicted: Bool { isPullRequest && !isDraft && mergeableState == "dirty" }
+
+    private var icon: String {
+        guard isPullRequest else { return "circle.dot" }
+        if isDraft { return "git.pull.request.draft" }
+        if isConflicted { return "git.merge.conflict" }
+        return "git.pull.request"
+    }
+
+    private var color: Color {
+        if isDraft { return .secondary }
+        if isConflicted { return .red }
+        return InProgressBadge.adaptiveGreen
+    }
+
+    private var tooltip: String {
+        if !isPullRequest { return "Issue" }
+        if isDraft { return "Draft pull request" }
+        if isConflicted { return "Pull request with merge conflicts" }
+        return "Pull request"
+    }
+
+    var body: some View {
+        LucideIcon(sf: icon, size: 13)
+            .foregroundStyle(color)
+            .help(tooltip)
+    }
+}
+
+/// Compact +additions/-deletions, for the todo row (the detail sheet shows
+/// the fuller `GitHubPRMetaRow` with branch names alongside it).
+struct GitHubDiffStat: View {
+    let additions: Int
+    let deletions: Int
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text("+\(additions)").foregroundStyle(InProgressBadge.adaptiveGreen)
+            Text("-\(deletions)").foregroundStyle(.red)
+        }
+        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+    }
+}
+
 
 // MARK: - Detail panel
 
@@ -1249,6 +1410,24 @@ struct DetailPanel: View {
     }
 }
 
+private func mergedSourceLogo(_ kind: Todo.SourceKind) -> IntegrationLogo {
+    switch kind {
+    case .granola: return .granola
+    case .github: return .github
+    case .linear: return .linear
+    case .slackChannel, .slackDM: return .slack
+    }
+}
+
+private func mergedSourceOpenTitle(_ kind: Todo.SourceKind) -> String {
+    switch kind {
+    case .granola: return "Open Granola note"
+    case .github: return "Open in GitHub"
+    case .linear: return "Open in Linear"
+    case .slackChannel, .slackDM: return "Open in Slack"
+    }
+}
+
 /// A merged source: title + source label, with open + unmerge icon buttons
 /// that reveal on hover.
 struct MergedSourceRow: View {
@@ -1259,21 +1438,33 @@ struct MergedSourceRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            if source.sourceKind == .github && source.githubIsPullRequest {
+                GitHubKindIcon(
+                    isPullRequest: true,
+                    isDraft: source.githubIsDraft,
+                    mergeableState: source.githubMergeableState
+                )
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(source.title.redacting(redacted))
                     .font(.system(size: 12))
                     .foregroundStyle(Color.primary.opacity(0.85))
-                Text(source.sourceLabel.redacting(redacted))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 8) {
+                    Text(source.sourceLabel.redacting(redacted))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                    if source.githubIsPullRequest, let a = source.githubAdditions, let d = source.githubDeletions {
+                        GitHubDiffStat(additions: a, deletions: d)
+                    }
+                }
             }
             Spacer(minLength: 6)
             HStack(spacing: 2) {
                 if let url = source.sourceURL {
                     SiftButton(variant: .subtle, iconOnly: true) { NSWorkspace.shared.open(url) } content: {
-                        IntegrationLogoView(logo: source.sourceKind == .granola ? .granola : .slack, size: 14)
+                        IntegrationLogoView(logo: mergedSourceLogo(source.sourceKind), size: 14)
                     }
-                    .help(source.sourceKind == .granola ? "Open Granola note" : "Open in Slack")
+                    .help(mergedSourceOpenTitle(source.sourceKind))
                 }
                 SiftButton(variant: .subtle, iconOnly: true, action: onUnmerge) {
                     Image(systemName: "arrow.uturn.backward").font(.system(size: 11, weight: .medium))

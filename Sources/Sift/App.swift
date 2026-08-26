@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import AppKit
+import CoreText
 import Combine
 import Sparkle
 
@@ -73,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        Self.registerBundledFonts()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -204,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func syncNow() { state.runSync() }
 
-    // MARK: - URL scheme handler (Slack OAuth callback)
+    // MARK: - URL scheme handler (Slack / GitHub OAuth callback)
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls where url.scheme?.lowercased() == Config.urlScheme {
@@ -213,9 +215,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleAppURL(_ url: URL) {
-        // Expect: sift://oauth/slack#token=…&user_id=…&state=…
         guard url.host?.lowercased() == "oauth" else { return }
-        guard url.pathComponents.contains("slack") else { return }
+        if url.pathComponents.contains("slack") {
+            handleSlackCallback(url)
+        } else if url.pathComponents.contains("github") {
+            handleGitHubCallback(url)
+        } else if url.pathComponents.contains("linear") {
+            handleLinearCallback(url)
+        }
+    }
+
+    private func handleSlackCallback(_ url: URL) {
+        // Expect: sift://oauth/slack#token=…&user_id=…&state=…
         do {
             let result = try OAuthCoordinator.shared.handleCallback(url)
             Keychain.write(result.token, for: SecretKey.slack)
@@ -243,6 +254,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             state.refreshConfigured()
             // First connect — populate right away.
             if state.hasConfigured { state.startScheduler(kickNow: true) }
+            NSApp.activate(ignoringOtherApps: true)
+            window.show(near: statusItem.button)
+        } catch {
+            state.lastError = "OAuth: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleGitHubCallback(_ url: URL) {
+        // Expect: sift://oauth/github#token=…&login=…&user_id=…&state=…
+        do {
+            let result = try GitHubOAuthCoordinator.shared.handleCallback(url)
+            Keychain.write(result.token, for: SecretKey.github)
+            settings.githubLogin = result.login
+            settings.githubUserID = result.userID
+
+            state.refreshConfigured()
+            NSApp.activate(ignoringOtherApps: true)
+            window.show(near: statusItem.button)
+        } catch {
+            state.lastError = "OAuth: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleLinearCallback(_ url: URL) {
+        // Expect: sift://oauth/linear#token=…&name=…&user_id=…&state=…
+        do {
+            let result = try LinearOAuthCoordinator.shared.handleCallback(url)
+            Keychain.write(result.token, for: SecretKey.linear)
+            if !result.refreshToken.isEmpty {
+                Keychain.write(result.refreshToken, for: SecretKey.linearRefresh)
+            }
+            settings.linearName = result.name
+            settings.linearUserID = result.userID
+
+            state.refreshConfigured()
             NSApp.activate(ignoringOtherApps: true)
             window.show(near: statusItem.button)
         } catch {
@@ -369,6 +415,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             systemSymbolName: count > 0 ? "tray.full" : "checkmark.circle",
             accessibilityDescription: "Sift"
         )
+    }
+
+    /// Register the bundled Iosevka weights (code/monospace font) with
+    /// CoreText. Same `Bundle.main` loading pattern as the SVG icons — never
+    /// `Bundle.module`, which bakes in a machine-specific path.
+    private static func registerBundledFonts() {
+        for name in ["Iosevka-Regular", "Iosevka-Bold"] {
+            guard let url = Bundle.main.url(forResource: name, withExtension: "ttf") else { continue }
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
     }
 
     /// Blink the tray icon's contents on/off (tray.full <-> tray) to signal a

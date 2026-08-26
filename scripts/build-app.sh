@@ -28,6 +28,7 @@ cp "$BIN" "$APP/Contents/MacOS/Sift"
 
 # Bundle the SVG assets straight into Contents/Resources, loaded via Bundle.main.
 cp Sources/Sift/Resources/*.svg "$APP/Contents/Resources/"
+cp Sources/Sift/Resources/*.ttf "$APP/Contents/Resources/"
 
 # Embed Sparkle.framework (auto-updates) and point the binary at it.
 if [ -d "$BIN_DIR/Sparkle.framework" ]; then

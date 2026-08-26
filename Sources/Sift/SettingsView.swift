@@ -76,12 +76,14 @@ struct SettingsView: View {
     @State private var modal: SiftModalConfig?
 
     enum IntegrationKind: Identifiable, Hashable {
-        case slack, granola
+        case slack, granola, github, linear
         case ai(LLMProviderKind)
         var id: String {
             switch self {
             case .slack: return "slack"
             case .granola: return "granola"
+            case .github: return "github"
+            case .linear: return "linear"
             case .ai(let p): return "ai-\(p.rawValue)"
             }
         }
@@ -234,6 +236,16 @@ struct IntegrationsPane: View {
                         name: "Granola",
                         isConnected: settings.granolaConfigured
                     ) { activeIntegration = .granola }
+                    IntegrationTile(
+                        logo: .github,
+                        name: "GitHub",
+                        isConnected: Keychain.read(SecretKey.github) != nil
+                    ) { activeIntegration = .github }
+                    IntegrationTile(
+                        logo: .linear,
+                        name: "Linear",
+                        isConnected: Keychain.read(SecretKey.linear) != nil
+                    ) { activeIntegration = .linear }
                 }
             }
         }
@@ -559,7 +571,7 @@ struct DangerZonePane: View {
                 }
                 if let last = state.lastReport {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\u{2022} \(last.newMentions) from mentions, \(last.newFromWatchedChannels) from watched")
+                        Text("\u{2022} \(last.newMentions) from mentions, \(last.newFromWatchedChannels) from watched, \(last.newFromGitHub) from GitHub, \(last.newFromLinear) from Linear")
                         Text("\u{2022} \(last.refreshed) refreshed \u{00b7} \(last.autoClosed) auto-closed \u{00b7} \(last.movedInProgress) \u{2192} in progress")
                         Text("\u{2022} \(last.mergedSources) merged \u{00b7} \(last.archived) archived")
                         if !last.errors.isEmpty {

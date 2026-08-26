@@ -522,12 +522,13 @@ struct TodoDetailSheet: View {
         let url: URL?
     }
 
-    /// All Slack sources (primary first, then merged by merge order). Granola
-    /// sources are excluded — there's no thread to render.
+    /// All Slack sources (primary first, then merged by merge order). Granola,
+    /// GitHub, and Linear sources are excluded — those render in their own
+    /// container, not as a Slack thread.
     private var slackSources: [Source] {
         var out: [Source] = []
         func add(_ key: String, _ label: String, _ url: URL?, _ kind: Todo.SourceKind) {
-            guard kind != .granola else { return }
+            guard kind == .slackChannel || kind == .slackDM else { return }
             let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
             guard parts.count == 2 else { return }
             out.append(Source(id: key, label: label, channelID: parts[0], parentTs: parts[1], url: url))
@@ -546,6 +547,9 @@ struct TodoDetailSheet: View {
     static let maxBodyHeight: CGFloat = 560
     static let headerReserve: CGFloat = 64
 
+    @StateObject private var githubLoader: GitHubDetailLoader
+    @StateObject private var linearLoader: LinearDetailLoader
+
     init(todo: Todo, onClose: @escaping () -> Void) {
         self.todo = todo
         self.onClose = onClose
@@ -554,7 +558,26 @@ struct TodoDetailSheet: View {
             channelID: parts.first ?? todo.channelID,
             parentTs: parts.count > 1 ? parts[1] : ""
         ))
+
+        // GitHub threadKey is "github:owner/repo#123" — the second `:`-split
+        // part is "owner/repo#123", split again on "#" for repo + number.
+        let githubRest = parts.count > 1 ? parts[1] : ""
+        let githubParts = githubRest.split(separator: "#", maxSplits: 1).map(String.init)
+        _githubLoader = StateObject(wrappedValue: GitHubDetailLoader(
+            repoFullName: githubParts.first ?? todo.channelName,
+            number: githubParts.count > 1 ? (Int(githubParts[1]) ?? 0) : 0,
+            isPullRequest: todo.githubIsPullRequest
+        ))
+
+        // Linear threadKey is "linear:<issueID>" — the second part is the ID.
+        _linearLoader = StateObject(wrappedValue: LinearDetailLoader(
+            issueID: parts.count > 1 ? parts[1] : ""
+        ))
     }
+
+    private var isSlack: Bool { todo.sourceKind == .slackChannel || todo.sourceKind == .slackDM }
+    private var isGitHub: Bool { todo.sourceKind == .github }
+    private var isLinear: Bool { todo.sourceKind == .linear }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -581,6 +604,12 @@ struct TodoDetailSheet: View {
                 .frame(width: 0, height: 0)
                 .opacity(0)
                 .accessibilityHidden(true)
+        }
+        .task {
+            // Slack loads itself inside `threadContainer` (`.task(id: current.id)`)
+            // so switching between merged sources reloads the right thread.
+            if isGitHub { await githubLoader.load() }
+            else if isLinear { await linearLoader.load() }
         }
     }
 
@@ -631,7 +660,10 @@ struct TodoDetailSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 DetailPanel(todo: todo)
-                if !slackSources.isEmpty { threadContainer } else { granolaNote }
+                if isSlack { threadContainer }
+                else if isGitHub { githubContainer }
+                else if isLinear { linearContainer }
+                else { granolaNote }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -658,7 +690,7 @@ struct TodoDetailSheet: View {
         let sources = slackSources
         let index = min(selectedSource, sources.count - 1)
         let current = sources[index]
-        return VStack(spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 IntegrationLogoView(logo: .slack, size: 14)
                 if sources.count > 1 {
@@ -735,6 +767,365 @@ struct TodoDetailSheet: View {
                 }
             }
         }
+    }
+
+    /// The GitHub issue/PR in its own rounded container: repo + Open in
+    /// GitHub over the diff stat (PRs only), body, and comments.
+    private var githubContainer: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                IntegrationLogoView(logo: .github, size: 14)
+                Text(todo.channelName.redacting(settings.redactionEnabled))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let url = todo.sourceURL {
+                    SiftButton(variant: .secondary) { NSWorkspace.shared.open(url) } content: {
+                        HStack(spacing: 5) {
+                            IntegrationLogoView(logo: .github, size: 13)
+                            Text("Open in GitHub").lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            Divider().opacity(0.5)
+            githubBody
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var githubBody: some View {
+        if githubLoader.loading {
+            HStack { Spacer(); SiftSpinner(); Spacer() }.frame(height: 80)
+        } else if let error = githubLoader.error {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Couldn’t load this item").font(.system(size: 12, weight: .medium))
+                Text(error).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                if let pr = githubLoader.prDetail {
+                    GitHubPRMetaRow(detail: pr)
+                }
+                if let body = githubLoader.body, !body.isEmpty {
+                    if settings.redactionEnabled {
+                        Text(body.redactingPII())
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.primary.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        GitHubMarkdownView(text: body)
+                    }
+                }
+                if !githubLoader.comments.isEmpty {
+                    Divider().opacity(0.5)
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(githubLoader.comments) { comment in
+                            GitHubCommentRow(comment: comment, redacted: settings.redactionEnabled)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// Branch names + diff stat for a pull request.
+private struct GitHubPRMetaRow: View {
+    let detail: GitHubClient.PullRequestDetail
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                LucideIcon(sf: "git.branch", size: 11)
+                Text(detail.headRef).font(.iosevka(size: 11))
+                Image(systemName: "arrow.right").font(.system(size: 9))
+                Text(detail.baseRef).font(.iosevka(size: 11))
+            }
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Text("+\(detail.additions)")
+                    .foregroundStyle(InProgressBadge.adaptiveGreen)
+                Text("-\(detail.deletions)")
+                    .foregroundStyle(.red)
+            }
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        }
+        .padding(.bottom, 2)
+    }
+}
+
+private struct GitHubCommentRow: View {
+    let comment: GitHubClient.Comment
+    let redacted: Bool
+
+    private var avatarURL: URL? {
+        redacted ? nil : comment.avatarURL
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            ThreadAvatar(url: avatarURL, name: comment.authorLogin, size: 22)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(redacted ? comment.authorLogin.redactingPII() : comment.authorLogin)
+                    .font(.system(size: 12, weight: .semibold))
+                if redacted {
+                    Text(comment.body.redactingPII())
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    GitHubMarkdownView(text: comment.body)
+                }
+            }
+        }
+    }
+}
+
+/// Loads a GitHub issue/PR's body + comments (and diff stats for PRs) for
+/// the detail sheet, mirroring `ThreadLoader`'s role for Slack.
+@MainActor
+final class GitHubDetailLoader: ObservableObject {
+    @Published var body: String?
+    @Published var comments: [GitHubClient.Comment] = []
+    @Published var prDetail: GitHubClient.PullRequestDetail?
+    @Published var loading = true
+    @Published var error: String?
+
+    private let repoFullName: String
+    private let number: Int
+    private let isPullRequest: Bool
+
+    init(repoFullName: String, number: Int, isPullRequest: Bool) {
+        self.repoFullName = repoFullName
+        self.number = number
+        self.isPullRequest = isPullRequest
+    }
+
+    func load() async {
+        loading = true
+        error = nil
+        guard let token = Keychain.read(SecretKey.github) else {
+            error = "GitHub isn't connected."
+            loading = false
+            return
+        }
+        guard number > 0, !repoFullName.isEmpty else {
+            error = "Couldn't determine which repo/issue this is."
+            loading = false
+            return
+        }
+        let client = GitHubClient(token: token)
+        // Run the detail fetch and the comments fetch concurrently rather
+        // than sequentially — comments don't depend on the detail response,
+        // so there's no reason to wait for one before starting the other.
+        async let commentsResult: [GitHubClient.Comment] = (try? await client.comments(
+            repoFullName: repoFullName, number: number
+        )) ?? []
+        do {
+            if isPullRequest {
+                let detail = try await client.pullRequestDetail(repoFullName: repoFullName, number: number)
+                prDetail = detail
+                body = detail.body
+            } else {
+                let detail = try await client.issueDetail(repoFullName: repoFullName, number: number)
+                body = detail.body
+            }
+            comments = await commentsResult
+        } catch {
+            comments = await commentsResult
+            self.error = "\(error.localizedDescription)"
+        }
+        loading = false
+    }
+}
+
+extension TodoDetailSheet {
+    /// The Linear issue in its own rounded container: team + Open in Linear
+    /// over the description and comment thread. Issue descriptions/comments
+    /// are markdown, same as GitHub's, so this reuses `GitHubMarkdownView`.
+    fileprivate var linearContainer: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                IntegrationLogoView(logo: .linear, size: 14)
+                Text(todo.channelName.redacting(settings.redactionEnabled))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let url = todo.sourceURL {
+                    SiftButton(variant: .secondary) { NSWorkspace.shared.open(url) } content: {
+                        HStack(spacing: 5) {
+                            IntegrationLogoView(logo: .linear, size: 13)
+                            Text("Open in Linear").lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            // Once the GitHub PR/issue has actually merged in as a source
+            // (see `mergeLinearGitHubLinks`), the "Merged sources" section
+            // below already shows it — this fallback line is only for the
+            // window before that's happened (or when it can't happen, e.g.
+            // the PR isn't one of the user's own GitHub search matches).
+            if let githubURL = linearLoader.linkedGitHubURL,
+               !todo.extraSources.contains(where: { $0.sourceKind == .github }) {
+                Divider().opacity(0.5)
+                Button { NSWorkspace.shared.open(githubURL) } label: {
+                    HStack(spacing: 6) {
+                        IntegrationLogoView(logo: .github, size: 12)
+                        Text("Also linked to a GitHub PR")
+                            .font(.system(size: 11, weight: .medium))
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Divider().opacity(0.5)
+            linearBody
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    fileprivate var linearBody: some View {
+        if linearLoader.loading {
+            HStack { Spacer(); SiftSpinner(); Spacer() }.frame(height: 80)
+        } else if let error = linearLoader.error {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Couldn’t load this issue").font(.system(size: 12, weight: .medium))
+                Text(error).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                if let description = linearLoader.description, !description.isEmpty {
+                    if settings.redactionEnabled {
+                        Text(description.redactingPII())
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.primary.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        GitHubMarkdownView(text: description)
+                    }
+                }
+                if !linearLoader.comments.isEmpty {
+                    Divider().opacity(0.5)
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(linearLoader.comments) { comment in
+                            LinearCommentRow(comment: comment, redacted: settings.redactionEnabled)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct LinearCommentRow: View {
+    let comment: LinearClient.Comment
+    let redacted: Bool
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            ThreadAvatar(url: redacted ? nil : comment.avatarURL, name: comment.authorName, size: 22)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(redacted ? comment.authorName.redactingPII() : comment.authorName)
+                    .font(.system(size: 12, weight: .semibold))
+                if redacted {
+                    Text(comment.body.redactingPII())
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    GitHubMarkdownView(text: comment.body)
+                }
+            }
+        }
+    }
+}
+
+/// Loads a Linear issue's description + comment thread for the detail
+/// sheet, mirroring `GitHubDetailLoader`'s role.
+@MainActor
+final class LinearDetailLoader: ObservableObject {
+    @Published var description: String?
+    @Published var comments: [LinearClient.Comment] = []
+    @Published var linkedGitHubURL: URL?
+    @Published var loading = true
+    @Published var error: String?
+
+    private let issueID: String
+
+    init(issueID: String) {
+        self.issueID = issueID
+    }
+
+    func load() async {
+        loading = true
+        error = nil
+        guard let token = Keychain.read(SecretKey.linear) else {
+            error = "Linear isn't connected."
+            loading = false
+            return
+        }
+        guard !issueID.isEmpty else {
+            error = "Couldn't determine which issue this is."
+            loading = false
+            return
+        }
+        let client = LinearClient(token: token)
+        // Concurrent — none of these three depend on each other.
+        async let commentsResult: [LinearClient.Comment] = (try? await client.comments(issueID: issueID)) ?? []
+        async let linkedGitHubResult: URL? = try? await client.linkedGitHubURL(issueID: issueID)
+        do {
+            description = try await client.description(issueID: issueID)
+            comments = await commentsResult
+            linkedGitHubURL = await linkedGitHubResult
+        } catch {
+            comments = await commentsResult
+            linkedGitHubURL = await linkedGitHubResult
+            self.error = "\(error.localizedDescription)"
+        }
+        loading = false
     }
 }
 
@@ -814,7 +1205,7 @@ private struct SlackBlocksView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 case .code(let code):
                     Text(code)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.iosevka(size: 12))
                         .foregroundStyle(Color.primary.opacity(0.85))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)

@@ -300,6 +300,9 @@ struct SiftMenuItem: View {
     var checked: Bool = false
     var destructive: Bool = false
     var shortcut: String? = nil
+    /// Small red dot on the right side of the row — an unseen-content
+    /// indicator (e.g. What's New), distinct from `checked`.
+    var showDot: Bool = false
     let action: () -> Void
 
     var body: some View {
@@ -310,6 +313,9 @@ struct SiftMenuItem: View {
                 }
                 Text(title)
                 Spacer(minLength: 8)
+                if showDot {
+                    Circle().fill(Color.red).frame(width: 6, height: 6)
+                }
                 if let shortcut {
                     Text(shortcut)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))

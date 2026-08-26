@@ -59,6 +59,15 @@ enum Lucide {
         "arrow.up.left.and.arrow.down.right": "maximize-2",
         "note.text": "file-text",
         "terminal": "square-terminal",
+        // Not real SF Symbol names — synthetic keys (dot-namespaced so they
+        // can't collide with an actual system symbol) for icons only ever
+        // wanted in their Lucide form, no SF Symbol fallback intended.
+        "git.branch": "git-branch",
+        "git.merge.conflict": "git-merge-conflict",
+        "git.pull.request": "git-pull-request",
+        "git.pull.request.draft": "git-pull-request-draft",
+        "circle.dot": "circle-dot",
+        "rocket": "rocket",
     ]
 
     private static var cache: [String: NSImage] = [:]

@@ -170,7 +170,7 @@ struct DiagnosticItemCard: View {
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
             Text(item.triggerText.prefix(400) + (item.triggerText.count > 400 ? "…" : ""))
-                .font(.system(size: 12, design: .monospaced))
+                .font(.iosevka(size: 12))
                 .foregroundStyle(.primary.opacity(0.8))
                 .padding(8)
                 .background(
@@ -182,7 +182,7 @@ struct DiagnosticItemCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(item.resolvedThreadLines.enumerated()), id: \.offset) { _, line in
                         Text(line)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.iosevka(size: 11))
                             .foregroundStyle(.primary.opacity(0.85))
                             .textSelection(.enabled)
                     }
@@ -266,7 +266,7 @@ struct DiagnosticItemCard: View {
 
     private func codeBlock(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11, design: .monospaced))
+            .font(.iosevka(size: 11))
             .foregroundStyle(.primary.opacity(0.85))
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)

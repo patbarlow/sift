@@ -24,4 +24,20 @@ enum Config {
         comps.queryItems = [URLQueryItem(name: "state", value: state)]
         return comps.url!
     }
+
+    /// Build the GitHub OAuth start URL on the worker with a random state token.
+    static func githubOAuthStartURL(state: String) -> URL {
+        var comps = URLComponents(url: oauthWorkerBaseURL.appendingPathComponent("/oauth/github/start"),
+                                  resolvingAgainstBaseURL: false)!
+        comps.queryItems = [URLQueryItem(name: "state", value: state)]
+        return comps.url!
+    }
+
+    /// Build the Linear OAuth start URL on the worker with a random state token.
+    static func linearOAuthStartURL(state: String) -> URL {
+        var comps = URLComponents(url: oauthWorkerBaseURL.appendingPathComponent("/oauth/linear/start"),
+                                  resolvingAgainstBaseURL: false)!
+        comps.queryItems = [URLQueryItem(name: "state", value: state)]
+        return comps.url!
+    }
 }

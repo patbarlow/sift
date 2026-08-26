@@ -93,14 +93,31 @@ final class Todo {
     // to lastSlackActivity.
     var lastActivityAt: Date?
 
+    // GitHub-sourced todos only. Populated on scan/refresh from the PR's
+    // mergeable_state and requested_reviewers, so the row can show a status
+    // badge without an extra API call at render time.
+    var githubIsPullRequest: Bool = false
+    var githubMergeableState: String?   // "clean" | "dirty" | "blocked" | "unstable" | "unknown" | nil
+    var githubAwaitingReview: Bool = false
+    var githubIsDraft: Bool = false
+    var githubAdditions: Int?
+    var githubDeletions: Int?
+
+    // Linear-sourced todos only.
+    var linearIsMention: Bool = false
+
     enum SourceKind {
         case slackChannel
         case slackDM
         case granola
+        case github
+        case linear
     }
 
     var sourceKind: SourceKind {
         if channelID.hasPrefix("granola:") { return .granola }
+        if channelID.hasPrefix("github:") { return .github }
+        if channelID.hasPrefix("linear:") { return .linear }
         if channelID.hasPrefix("D") || channelID.hasPrefix("G") { return .slackDM }
         // Group DMs can have C-prefixed IDs; detect by resolved name pattern
         // (no channel has a comma-separated name like "Alice, Bob").
@@ -108,12 +125,33 @@ final class Todo {
         return .slackChannel
     }
 
-    /// Display label for the source pill (no # for DMs/Granola).
+    /// Display label for the source pill (no # for DMs/Granola/GitHub/Linear).
     var sourceLabel: String {
         switch sourceKind {
         case .slackChannel: return "#\(channelName)"
         case .slackDM: return channelName
         case .granola: return channelName
+        case .github: return channelName
+        case .linear: return channelName
+        }
+    }
+
+    /// Label + SF Symbol for the "open at the source" action, wherever it
+    /// appears (row context menu, detail sheet).
+    var openSourceActionTitle: String {
+        switch sourceKind {
+        case .granola: return "Open Granola note"
+        case .github: return "Open in GitHub"
+        case .linear: return "Open in Linear"
+        case .slackChannel, .slackDM: return "Open in Slack"
+        }
+    }
+    var openSourceSystemImage: String {
+        switch sourceKind {
+        case .granola: return "note.text"
+        case .github: return "chevron.left.slash.chevron.right"
+        case .linear: return "circle.grid.2x2"
+        case .slackChannel, .slackDM: return "bubble.left"
         }
     }
 
@@ -188,6 +226,15 @@ final class TodoSource {
     var mergedAt: Date
     var todo: Todo?
 
+    // Carried over from a merged GitHub PR/issue so its row can show the
+    // same kind glyph and diff stat a standalone GitHub todo would, instead
+    // of collapsing to a plain title/label row once folded in.
+    var githubIsPullRequest: Bool = false
+    var githubIsDraft: Bool = false
+    var githubMergeableState: String?
+    var githubAdditions: Int?
+    var githubDeletions: Int?
+
     init(title: String,
          summary: String,
          classification: String,
@@ -198,7 +245,12 @@ final class TodoSource {
          sourceURL: URL?,
          lastActivity: Date,
          lastSeenTs: String,
-         mergedAt: Date = Date()) {
+         mergedAt: Date = Date(),
+         githubIsPullRequest: Bool = false,
+         githubIsDraft: Bool = false,
+         githubMergeableState: String? = nil,
+         githubAdditions: Int? = nil,
+         githubDeletions: Int? = nil) {
         self.title = title
         self.summary = summary
         self.classification = classification
@@ -210,10 +262,17 @@ final class TodoSource {
         self.lastActivity = lastActivity
         self.lastSeenTs = lastSeenTs
         self.mergedAt = mergedAt
+        self.githubIsPullRequest = githubIsPullRequest
+        self.githubIsDraft = githubIsDraft
+        self.githubMergeableState = githubMergeableState
+        self.githubAdditions = githubAdditions
+        self.githubDeletions = githubDeletions
     }
 
     var sourceKind: Todo.SourceKind {
         if channelID.hasPrefix("granola:") { return .granola }
+        if channelID.hasPrefix("github:") { return .github }
+        if channelID.hasPrefix("linear:") { return .linear }
         if channelID.hasPrefix("D") || channelID.hasPrefix("G") { return .slackDM }
         if channelName.contains(", ") && !channelName.hasPrefix("#") { return .slackDM }
         return .slackChannel
@@ -222,7 +281,7 @@ final class TodoSource {
     var sourceLabel: String {
         switch sourceKind {
         case .slackChannel: return "#\(channelName)"
-        case .slackDM, .granola: return channelName
+        case .slackDM, .granola, .github, .linear: return channelName
         }
     }
 }
@@ -367,7 +426,20 @@ extension Todo {
     func fillingDates(_ text: String) -> String {
         guard text.contains("{due}") else { return text }
         let phrase = dueDate.map { Todo.relativeDayPhrase(for: $0) } ?? "soon"
-        return text.replacingOccurrences(of: "{due}", with: phrase)
+        var result = text
+        // "on tomorrow"/"on today"/"on yesterday" is ungrammatical — unlike a
+        // weekday or date ("on Friday"), those relative words take no
+        // preposition. The assessor sometimes writes "on {due}" anyway; fix it
+        // here (render time) rather than only in the prompt, so it corrects
+        // itself for summaries already stored, not just future ones.
+        if ["today", "tomorrow", "yesterday"].contains(phrase) {
+            if result.contains("On {due}") {
+                let capitalized = phrase.prefix(1).uppercased() + phrase.dropFirst()
+                return result.replacingOccurrences(of: "On {due}", with: capitalized)
+            }
+            result = result.replacingOccurrences(of: "on {due}", with: "{due}")
+        }
+        return result.replacingOccurrences(of: "{due}", with: phrase)
     }
 
     /// The summariser model sometimes appends a stray closing quote after the
