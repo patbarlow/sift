@@ -12,7 +12,6 @@ struct WhatsNewEntry: Identifiable {
     /// Bundled brand mark(s) shown on the hero. Falls back to a generic
     /// sparkle when empty; renders side by side when there's more than one.
     let heroIcons: [IntegrationLogo]
-    let heroAccent: Color
     /// Shows a "Connect now →" link under the body that opens Settings to
     /// Integrations — only for entries introducing something to connect.
     let showsConnectAction: Bool
@@ -24,14 +23,12 @@ struct WhatsNewEntry: Identifiable {
     }()
 
     init(id: String, date: String, heading: String, body: String,
-         heroIcons: [IntegrationLogo] = [], heroAccent: Color,
-         showsConnectAction: Bool = false) {
+         heroIcons: [IntegrationLogo] = [], showsConnectAction: Bool = false) {
         self.id = id
         self.date = Self.dateFormatter.date(from: date) ?? Date()
         self.heading = heading
         self.body = body
         self.heroIcons = heroIcons
-        self.heroAccent = heroAccent
         self.showsConnectAction = showsConnectAction
     }
 }
@@ -45,7 +42,6 @@ enum WhatsNew {
             heading: "Linear + GitHub integrations",
             body: "You can now pull todos from Linear issues assigned to you, and from GitHub PRs you've opened or are waiting on your review.",
             heroIcons: [.linear, .github],
-            heroAccent: Color(red: 0.20, green: 0.19, blue: 0.24),
             showsConnectAction: true
         ),
         WhatsNewEntry(
@@ -54,15 +50,15 @@ enum WhatsNew {
             heading: "Slack triage",
             body: "Sift watches your Slack for threads that actually need something from you and turns them into todos, with the original thread right there for context — not another inbox to check separately.",
             heroIcons: [.slack],
-            heroAccent: Color(red: 0.29, green: 0.09, blue: 0.29)
+            showsConnectAction: true
         ),
         WhatsNewEntry(
             id: "2026-06-granola",
-            date: "2026-06-17",
+            date: "2026-06-20",
             heading: "Granola meeting notes",
             body: "Action items from your Granola notes come in as todos too, so a commitment made in a meeting doesn't just live in a transcript no one reopens.",
             heroIcons: [.granola],
-            heroAccent: Color(red: 0.80, green: 0.46, blue: 0.22)
+            showsConnectAction: true
         ),
     ]
 
@@ -130,47 +126,24 @@ private struct WhatsNewEntryView: View {
 
     private var hero: some View {
         ZStack {
-            LinearGradient(
-                colors: [entry.heroAccent, entry.heroAccent.opacity(0.75)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
+            Color.primary.opacity(0.045)
             if entry.heroIcons.isEmpty {
                 Image(systemName: "sparkles")
                     .font(.system(size: 36, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 20) {
                     ForEach(Array(entry.heroIcons.enumerated()), id: \.offset) { _, logo in
-                        HeroBrandMark(logo: logo)
+                        IntegrationLogoView(logo: logo, size: 44)
                     }
                 }
             }
         }
         .frame(height: 140)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-}
-
-@MainActor
-private struct HeroBrandMark: View {
-    let logo: IntegrationLogo
-
-    var body: some View {
-        if let nsImage = logo.image(for: .dark) {
-            // Always the dark-mode (light-colored) glyph variant, not the
-            // ambient colorScheme's — the hero background is always a solid
-            // accent, so it always wants the light-on-dark mark regardless
-            // of whether the app itself is in light or dark mode right now.
-            Image(nsImage: nsImage)
-                .resizable()
-                .interpolation(.high)
-                .scaledToFit()
-                .frame(width: 44, height: 44)
-                .opacity(0.92)
-        } else {
-            Image(systemName: "sparkles")
-                .font(.system(size: 36, weight: .medium))
-                .foregroundStyle(.white.opacity(0.9))
-        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
     }
 }
